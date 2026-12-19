@@ -46,7 +46,7 @@ struct Thread {
         // Oracle
         if (ply) {
             // Repetition
-            for (i32 i = 4; i <= ply; i += 2)
+            for (i32 i = 4; i <= ply && i <= board.halfmove; i += 2)
                 if (board.hash == visited[ply - i])
                     return DRAW;
 
@@ -68,12 +68,15 @@ struct Thread {
         if (tt.key != i16(board.hash))
             tt = {};
 
+        // Mate scores in the table are stored relative to the storing node; make them ply-relative
+        tt.score += abs(tt.score) >= WIN ? (tt.score > 0 ? -ply : ply) : 0;
+
         // Cutoff
-        else if (!is_pv && !excluded && depth <= tt.depth && tt.bound != tt.score < beta)
+        if (tt.key && !is_pv && !excluded && depth <= tt.depth && tt.bound != tt.score < beta)
             return tt.score;
 
-        // Static eval
-        stack_eval[ply] = INF;
+        // Static eval (best is still -INF here, so -best is INF)
+        stack_eval[ply] = -best;
 
         // Cutoff count
         cutoff_count[ply + 1] = 0;
@@ -119,6 +122,7 @@ struct Thread {
                 child.hash ^= KEYS[PIECE_NONE][0];
                 child.hash ^= KEYS[PIECE_NONE][child.enpassant];
                 child.enpassant = SQUARE_NONE;
+                child.halfmove = 0;
 
                 stack_conthist[ply + 4] = conthist[WHITE_PAWN];
 
@@ -447,7 +451,7 @@ struct Thread {
 
         // Update transposition
         if (!excluded)
-            TTABLE[board.hash >> TT_SHIFT] = { i16(board.hash), tt.move, i16(best), u8(depth), u8(bound) };
+            TTABLE[board.hash >> TT_SHIFT] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound) };
 
         return best;
     }
@@ -518,7 +522,7 @@ struct Thread {
                 cout << "score ";
 
                 if (score >= WIN) {
-                    cout << "mate " << i32((INF - score) / 2) << " ";
+                    cout << "mate " << i32((INF - score + 1) / 2) << " ";
                 }
                 else if (score <= -WIN) {
                     cout << "mate " << i32((-INF - score) / 2) << " ";

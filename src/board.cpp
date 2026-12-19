@@ -246,7 +246,7 @@ struct Board {
         u64 occupied = colors[WHITE] | colors[BLACK],
             targets = is_all ? ~colors[stm] : colors[!stm],
             pawns = pieces[PAWN] & colors[stm],
-            pawns_push = (stm ? south(pawns) : north(pawns)) & ~occupied & (is_all ? ~0ull : 0xff000000000000ff),
+            pawns_push = (stm ? south(pawns) : north(pawns)) & ~occupied & (is_all ? -1 : 0xff000000000000ff),
             pawns_targets = colors[!stm] | (enpassant < SQUARE_NONE ? 1ull << enpassant : 0);
 
 #ifdef OB
@@ -361,8 +361,8 @@ struct Board {
                         if (west(pawns_us) & pawns_us & 1ull << square)
                             eval += (get_data(square / 8 + INDEX_PHALANX) + OFFSET_PHALANX) * SCALE;
 
-                        // Passed pawn
-                        if (!(0x101010101010101u << square & (pawns_them | pawns_threats)))
+                        // Passed pawn (ahead only, excluding own square)
+                        if (!(0x101010101010101u << square + 8 & (pawns_them | pawns_threats)))
                             eval += (
                                 // Passed pawn
                                 get_data(square / 8 + INDEX_PASSER) +
@@ -539,6 +539,8 @@ struct Board {
 
         for (i32 i = 0; i < 64; i++)
             board[i] = PIECE_NONE;
+
+        hash ^= KEYS[PIECE_NONE][castled];
 
         for (i32 i = 0; i < 8; i++)
             edit(i + A1, LAYOUT[i] * 2 + WHITE),

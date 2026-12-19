@@ -262,11 +262,11 @@ u64 attack(u64 mask, u64 occupied, i32 type) {
 #else
     // Knight
     if (type < BISHOP)
-        return (mask << 6 | mask >> 10) & 0x3f3f3f3f3f3f3f3f | (mask << 10 | mask >> 6) & 0xfcfcfcfcfcfcfcfc | (mask << 17 | mask >> 15) & ~0x101010101010101 | (mask << 15 | mask >> 17) & ~0x8080808080808080;
+        return north(nw(mask) | ne(mask)) | south(sw(mask) | se(mask)) | east(ne(mask) | se(mask)) | west(nw(mask) | sw(mask));
 
     // King
     if (type > QUEEN)
-        return mask << 8 | mask >> 8 | (mask >> 1 | mask >> 9 | mask << 7) & ~0x8080808080808080 | (mask << 1 | mask << 9 | mask >> 7) & ~0x101010101010101;
+        return north(mask) | south(mask) | east(mask) | west(mask) | nw(mask) | ne(mask) | sw(mask) | se(mask);
     
 #endif
     // Slider
@@ -284,7 +284,7 @@ u64 attack(u64 mask, u64 occupied, i32 type) {
 
     return
         (type != ROOK) * (hyperbola(mask, occupied, DIAG[0][LSB(mask)]) | hyperbola(mask, occupied, DIAG[1][LSB(mask)])) |
-        (type > BISHOP) * (hyperbola(mask, occupied, mask ^ 0x101010101010101u << LSB(mask) % 8) | ray(mask, occupied, east) | ray(mask, occupied, west));
+        (type > BISHOP) * (ray(mask, occupied, north) | ray(mask, occupied, south) | ray(mask, occupied, east) | ray(mask, occupied, west));
 }
 
 // Shared states
