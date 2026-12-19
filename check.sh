@@ -3,6 +3,7 @@ set -eu
 
 make quark mini-bench
 ./quark bench
+python3 tests/uci.py ./quark
 check_perft() {
     expected=$1
     shift
@@ -26,6 +27,8 @@ check_perft 228 3 'k7/8/8/8/8/5n2/8/4K3 w - - 0 1'
 # illegal evasions earlier can change the selection order of equal scores.
 reference=$(mktemp)
 trap 'rm -f "$reference"' EXIT
+g++ -std=c++23 -Isrc -pthread tests/tt.cpp -o "$reference"
+"$reference"
 g++ -DOB_TEST -DCHECK_MINI -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
 "$reference" test
 nodes=$("$reference" bench | awk 'END{print $1}')

@@ -156,7 +156,7 @@ struct Board {
                         KEYS[PIECE_NONE][enpassant] ^ KEYS[PIECE_NONE][0];
         if (board[to] != PIECE_NONE)
             predicted ^= KEYS[board[to]][to];
-        __builtin_prefetch(&TTABLE[predicted >> TT_SHIFT]);
+        __builtin_prefetch(tt_cluster(predicted));
     }
 #endif
 
@@ -195,15 +195,23 @@ struct Board {
             edit((from + to) / 2, WHITE_ROOK + stm);
         }
 
+#ifdef OB
+        castled |= CASTLE_MASK[from] | CASTLE_MASK[to];
+#else
         if (from == H1 || to == H1) castled |= CASTLED_WK;
         if (from == A1 || to == A1) castled |= CASTLED_WQ;
         if (from == H8 || to == H8) castled |= CASTLED_BK;
         if (from == A8 || to == A8) castled |= CASTLED_BQ;
+#endif
 
         hash ^= KEYS[PIECE_NONE][castled];
         hash ^= KEYS[PIECE_NONE][0];
 
+#ifdef OB
+        __builtin_prefetch(tt_cluster(hash));
+#else
         __builtin_prefetch(&TTABLE[hash >> TT_SHIFT]);
+#endif
 
         // Update side to move
         stm ^= 1;
@@ -296,11 +304,74 @@ struct Board {
         return list - list_start;
     }
 
+#ifdef OB
+    i32 first_legal() {
+        i32 moves[MAX_MOVE];
+        i32 count = movegen(moves, TRUE);
+        for (i32 i = 0; i < count; i++) {
+            Board child = *this;
+            if (!child.make(moves[i])) return moves[i];
+        }
+        return MOVE_NONE;
+    }
+
+    // Pawn structure is shared by both sides. Keep the color masks for an
+    // exact hit check and store all passers on their original squares.
+    struct PawnEntry {
+        u64 white, black, passers;
+        i32 score;
+    };
+
+    const PawnEntry& pawn_structure() const {
+        static thread_local PawnEntry cache[1024];
+        auto& entry = cache[hash_corrhist[HASH_PAWN] % size(cache)];
+        u64 white = colors[WHITE] & pieces[PAWN], black = colors[BLACK] & pieces[PAWN];
+        if (entry.white == white && entry.black == black) return entry;
+
+        entry = {white, black, 0, 0};
+        for (int side = WHITE; side <= BLACK; ++side) {
+            u64 us = side ? BSWAP(black) : white, them = side ? BSWAP(white) : black;
+            // Spread blocked or attacked squares strictly south.
+            u64 blocked = south(them | se(them) | sw(them));
+            blocked |= blocked >> 8;
+            blocked |= blocked >> 16;
+            blocked |= blocked >> 32;
+            u64 passed = us & ~blocked;
+            entry.passers |= side ? BSWAP(passed) : passed;
+            i32 score = POPCNT(us & (ne(us) | nw(us))) * PAWN_PROTECTED -
+                        POPCNT(us & (north(us) | us << 16)) * PAWN_DOUBLED;
+            for (u64 mask = us; mask; mask &= mask - 1) {
+                i32 sq = LSB(mask);
+                score += PST[PAWN][sq];
+                if (west(us) & (1ull << sq))
+                    score += (get_data(sq / 8 + INDEX_PHALANX) + OFFSET_PHALANX) * SCALE;
+                if (passed & (1ull << sq))
+                    score += (get_data(sq / 8 + INDEX_PASSER) + OFFSET_PASSER) * SCALE;
+            }
+            entry.score += side ? -score : score;
+        }
+        return entry;
+    }
+
+    i32 eval() const {
+#else
     i32 eval() {
+#endif
         i32 eval = trend / 2 + (trend / 4 << 16),
             phases[2] {};
 
+#ifdef OB
+        const auto& pawns = pawn_structure();
+        eval += pawns.score;
+#endif
         for (i32 color = WHITE; color < 2; color++) {
+#ifdef OB
+            u64 pieces[6], colors[2];
+            for (i32 type = PAWN; type < TYPE_NONE; type++)
+                pieces[type] = color ? BSWAP(this->pieces[type]) : this->pieces[type];
+            for (i32 side = WHITE; side <= BLACK; side++)
+                colors[side] = color ? BSWAP(this->colors[side]) : this->colors[side];
+#endif
             u64 pawns_us = pieces[PAWN] & colors[color],
                 pawns_them = pieces[PAWN] & colors[!color],
                 pawns_attacks = ne(pawns_us) | nw(pawns_us),
@@ -311,34 +382,30 @@ struct Board {
             i32 king_us = LSB(pieces[KING] & colors[color]),
                 king_them = LSB(pieces[KING] & colors[!color]);
 
+#ifdef OB
+            eval += (POPCNT(pieces[BISHOP] & colors[color]) > 1) * BISHOP_PAIR;
+            u64 passed = (color ? BSWAP(pawns.passers) : pawns.passers) & pawns_us;
+            for (; passed; passed &= passed - 1) {
+                i32 sq = LSB(passed);
+                auto distance = [sq](i32 king) {
+                    return max(abs(sq / 8 + 1 - king / 8), abs(sq % 8 - king % 8));
+                };
+                eval += (get_data(distance(king_us) + INDEX_KING_PASSER_US) +
+                         get_data(distance(king_them) + INDEX_KING_PASSER_THEM)) * SCALE;
+            }
+
+            #pragma GCC unroll 5
+            for (i32 type = KNIGHT; type < TYPE_NONE; type++) {
+#else
             eval +=
                 // Bishop pair
                 (POPCNT(pieces[BISHOP] & colors[color]) > 1) * BISHOP_PAIR -
                 // Pawn doubled
                 POPCNT(pawns_us & (north(pawns_us) | pawns_us << 16)) * PAWN_DOUBLED;
 
-#ifdef OB
-            // Pawn PST, structure and passer distances depend only on pawns and kings.
-            // Verify the actual bitboards and both kings, even on a hash hit.
-            struct PawnEntry {
-                u64 us, them;
-                i32 kings, score;
-            };
-            static thread_local PawnEntry cache[2048];
-            auto& entry = cache[(hash_corrhist[HASH_PAWN] % (size(cache) / 2)) * 2 + color];
-            i32 kings = king_us * 64 + king_them;
-            bool cached = entry.us == pawns_us && entry.them == pawns_them && entry.kings == kings;
-            if (cached) eval += entry.score;
-            i32 before_pawns = eval;
-
-            #pragma GCC unroll 6
-#endif
             for (i32 type = PAWN; type < TYPE_NONE; type++) {
-                u64 mask = pieces[type] & colors[color];
-
-#ifdef OB
-                if (type == PAWN && cached) continue;
 #endif
+                u64 mask = pieces[type] & colors[color];
                 for (; mask;) {
                     i32 square = LSB(mask);
                     mask &= mask - 1;
@@ -349,13 +416,13 @@ struct Board {
                     // PST
 #ifdef OB
                     eval += PST[type][square];
+                    {
 #else
                     eval += MATERIAL[type] + (
                         get_data(type * 8 + square / 8 + INDEX_PST_RANK) +
                         get_data(type * 8 + square % 8 + INDEX_PST_FILE) +
                         OFFSET_PST
                     ) * SCALE;
-#endif
                     if (!type) {
                         // Pawn phalanx
                         if (west(pawns_us) & pawns_us & 1ull << square)
@@ -377,6 +444,7 @@ struct Board {
                             eval += PAWN_PROTECTED;
                     }
                     else {
+#endif
                         // Mobility
                         u64 mobility = attack(1ull << square, colors[WHITE] | colors[BLACK], type);
 
@@ -410,16 +478,15 @@ struct Board {
                             eval += MINOR_BEHIND_PAWN;
                     }
                 }
-#ifdef OB
-                if (type == PAWN)
-                    entry = {pawns_us, pawns_them, kings, eval - before_pawns};
-#endif
             }
 
+#ifdef OB
+#else
             // Flip board
             for (i32 type = PAWN; type < TYPE_NONE; type++)
                 pieces[type] = BSWAP(pieces[type]),
                 colors[type % 2] = BSWAP(colors[type % 2]);
+#endif
 
             eval = -eval;
         }
@@ -429,6 +496,9 @@ struct Board {
             phase = phases[WHITE] + phases[BLACK],
             x = POPCNT(pieces[PAWN] & colors[strong]);
 
+#ifdef OB_FULL
+        phase = min(phase, 24);
+#endif
 #ifdef OB
         if (stm) eval = -eval;
         return (
@@ -439,7 +509,12 @@ struct Board {
             i16(eval = stm ? -eval : eval) * phase +
 #endif
             // Endgame eval
+#ifdef OB_FULL
+            // A negative packed midgame score borrowed one endgame unit.
+            ((eval + 0x8000) >> 16) * (
+#else
             (eval >> 16) * (
+#endif
                 // Scale eval down for positions with no pawns and low material difference
                 !x && phases[strong] - phases[!strong] < 2 ? 1 :
                 // Scale eval down with the number of pawns

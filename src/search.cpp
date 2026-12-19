@@ -13,8 +13,10 @@ struct Thread {
     u64 nodes,
         nodes_table[4096],
         visited[STACK_SIZE];
-    i16 id,
-        qhist[2][4096],
+#ifdef OB
+    i16 id;
+#endif
+    i16 qhist[2][4096],
         corrhist[2][CORRHIST_SIZE],
         stack_eval[STACK_SIZE],
         cutoff_count[STACK_SIZE];
@@ -26,19 +28,26 @@ struct Thread {
             best = -INF,
             is_improving = FALSE,
             quiet_count = 0,
-            searched_count = 0,
             legals = 0,
             bound = BOUND_UPPER,
             move_scores[MAX_MOVE],
             move_list[MAX_MOVE];
 
         // Clamp depth for qsearch
-        if (depth < 0)
-            depth = 0;
+        depth = max(depth, 0);
 
         // Abort
-        if (!id && !(++nodes & 4095) && now() > TIME_LIMIT)
+#ifdef OB
+        if (LIMITS.nodes && (THREADS == 1 ? nodes : SEARCH_NODES.fetch_add(1, memory_order_relaxed)) >= LIMITS.nodes) {
+            STOP = true;
+            return DRAW;
+        }
+        if (!id && !(++nodes & 4095) && time_up(LIMITS.hard))
+            STOP = true;
+#else
+        if (!(++nodes & 4095) && now() > TIME_LIMIT)
             STOP++;
+#endif
 
         if (STOP || ply >= MAX_PLY)
             return DRAW;
@@ -50,25 +59,40 @@ struct Thread {
                 if (board.hash == visited[ply - i])
                     return DRAW;
 
+#ifdef OB_FULL
+            // Only same-side history within the reversible sequence can match.
+            // A null move resets halfmove, so it also cuts off pre-root history.
+            for (i32 i = 2 - (ply & 1); i <= i32(VISITED_COUNT) && ply + i <= board.halfmove; i += 2)
+                if (board.hash == VISITED[VISITED_COUNT - i])
+#else
             for (i32 i = 0; i < VISITED_COUNT; i++)
                 if (board.hash == VISITED[i])
+#endif
                     return DRAW;
 
             // Fifty-move rule
             if (board.halfmove > 99)
+#ifdef OB_FULL
+                return board.checkers && !board.first_legal() ? ply - INF : DRAW;
+#else
                 return DRAW;
+#endif
         }
 
         // Update hash history
         visited[ply] = board.hash;
 
         // Probe transposition table
+#ifdef OB
+        TTProbe slot(board.hash);
+        TTEntry tt = slot.entry;
+#else
         TTEntry tt = TTABLE[board.hash >> TT_SHIFT];
-
         if (tt.key != i16(board.hash))
             tt = {};
+#endif
 
-        // Mate scores in the table are stored relative to the storing node; make them ply-relative
+        // Convert mate distances from node-relative to root-relative.
         tt.score += abs(tt.score) >= WIN ? (tt.score > 0 ? -ply : ply) : 0;
 
         // Cutoff
@@ -131,103 +155,65 @@ struct Thread {
                 if (score >= beta)
                     return score < WIN ? score : beta;
             }
-
-#ifdef OB
-            // ProbCut
-            if (false && !is_pv && !excluded && depth >= 3 && abs(beta) < WIN) {
-                i32 pcBeta = beta + 241 - 64 * is_improving;
-
-                if (!(tt.key && tt.score < pcBeta)) {
-                    i32 pcMoves[MAX_MOVE];
-                    i32 pcCount = board.movegen(pcMoves, FALSE);
-
-                    for (i32 i = 0; i < pcCount; i++) {
-                        i32 mv = pcMoves[i];
-
-                        if (mv == excluded || !board.see(mv, pcBeta - stack_eval[ply]))
-                            continue;
-
-                        Board child = board;
-
-                        if (child.make(mv))
-                            continue;
-
-                        stack_conthist[ply + 4] = &conthist[board.board[move_from(mv)]][move_to(mv)];
-
-                        i32 value = -search(child, -pcBeta, -pcBeta + 1, ply + 1, 0, FALSE);
-
-                        if (value >= pcBeta) {
-                            i32 probeDepth = depth - (is_improving ? 5 : 3);
-
-                            if (probeDepth > 0)
-                                value = -search(child, -pcBeta, -pcBeta + 1, ply + 1, probeDepth, FALSE);
-
-                            if (value >= pcBeta)
-                                return value - (pcBeta - beta);
-                        }
-                    }
-                }
-            }
-
-            // Small ProbCut idea
-            if (false && !is_pv && !excluded && tt.key && tt.bound == BOUND_LOWER && tt.depth >= depth - 4 && tt.score >= beta + 428 && abs(beta) < WIN)
-                return beta + 428;
-#endif
         }
-
-#ifdef OB
-        // Internal iterative reduction
-        if (false && !is_pv && depth >= 4 && !tt.move && !board.checkers && !excluded)
-            depth--;
-#endif
 
         // Generate moves
         i32 move_count = board.movegen(move_list, depth || board.checkers);
 
-#ifdef OB
-        i32 losing_captures = 0;
-#endif
-        // Score moves
-        for (i32 i = 0; i < move_count; i++) {
-            i32 move = move_list[i];
-
-            move_scores[i] =
-                // Hash move
-                move == tt.move ? 1e8 :
-                // Quiet moves
-                board.quiet(move) ?
-                    // Quiet history
-                    qhist[board.stm][move & 4095] +
-                    // Conthist 4-ply
-                    stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
-                    // Conthist 2-ply
-                    2.1 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
-                    // Conthist 1-ply
-                    2.2 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)] :
-                // Noisy moves
-                    // MVV
-                    VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] * 16 +
-                    // Noisy history
-                    nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] +
-                    // SEE
-                    board.see(move, 0) * 2e7 - 1e7;
-#ifdef OB
-            losing_captures += move_scores[i] < -1000000;
-#endif
+        i32 first = 0;
+#ifdef OB_FULL
+        // Validate the hash move against the generated list. Delay history
+        // lookups and exchange tests until it fails to cut off.
+        int losing_captures = 0;
+        if (tt.move) {
+            auto end = move_list + move_count;
+            auto it = find(move_list, end, tt.move);
+            if (it != end) {
+                swap(*it, move_list[0]);
+                move_scores[0] = 100000000;
+                first = 1;
+            }
         }
-
-        // Iterate moves
+#endif
         for (i32 i = 0; i < move_count; i++) {
-            // Sort next move
-            i32 next = i;
+            if (i == first) {
+                for (i32 k = first; k < move_count; k++) {
+                    i32 move = move_list[k];
 
-            for (i32 k = i; k < move_count; k++)
-                if (move_scores[k] > move_scores[next])
-                    next = k;
-            
-            swap(move_list[i], move_list[next]);
-            swap(move_scores[i], move_scores[next]);
+                    move_scores[k] =
+                        // Hash move
+                        move == tt.move ? 1e8 :
+                        // Quiet moves
+                        board.quiet(move) ?
+                            // Quiet history
+                            qhist[board.stm][move & 4095] +
+                            // Conthist 4-ply
+                            stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
+                            // Conthist 2-ply
+                            2.1 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
+                            // Conthist 1-ply
+                            2.2 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)] :
+                        // Noisy moves
+                            // MVV
+                            VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] * 16 +
+                            // Noisy history
+                            nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] +
+                            // SEE
+                            board.see(move, 0) * 2e7 - 1e7;
+#ifdef OB_FULL
+                    losing_captures += move_scores[k] < -1000000;
+#endif
+                }
+            }
 
+            if (i >= first) {
+                i32 next = i;
+                for (i32 k = i + 1; k < move_count; k++)
+                    if (move_scores[k] > move_scores[next])
+                        next = k;
+                swap(move_list[i], move_list[next]);
+                swap(move_scores[i], move_scores[next]);
+            }
 #ifdef OB
             board.prefetch_child(move_list[i]);
 #endif
@@ -237,19 +223,18 @@ struct Thread {
                 depth_next = depth - 1;
 
             // Start nodes count
-            u64 nodes_start = !id && !ply ? nodes : 0;
+#ifdef OB
+            bool root = !id && !ply;
+#else
+            i32 root = !ply;
+#endif
+            u64 nodes_start = nodes;
 
             // Quiet pruning and SEE pruning in qsearch
             if (!depth && best > -WIN && move_scores[i] < 1e6)
                 break;
 
-#ifdef OB
-            // Qsearch capture futility
-            if (false && !depth && !board.checkers && !is_quiet && !move_promo(move) && move != tt.move && stack_eval[ply] + 306 + VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] < alpha)
-                continue;
-#endif
-
-#ifdef OB
+#ifdef OB_FULL
             // Quiet scores only decrease. After either test fails, only losing
             // captures can still matter. Preserve selection order for tied captures.
             if (ply && best > -WIN && is_quiet &&
@@ -280,12 +265,6 @@ struct Thread {
             // SEE pruning in pvsearch
             if (ply && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
                 continue;
-
-#ifdef OB
-            // Continuation history pruning
-            if (false && ply && is_quiet && depth <= 8 && move_scores[i] < -4000 * depth)
-                continue;
-#endif
 
             // Make
             if (move == excluded)
@@ -318,12 +297,6 @@ struct Thread {
 
             // Update stack
             stack_conthist[ply + 4] = &conthist[board.board[move_from(move)]][move_to(move)];
-
-#ifdef OB
-            // Capture futility pruning
-            if (false && ply && legals && depth <= 8 && !board.checkers && !is_quiet && !child.checkers && !move_promo(move) && stack_eval[ply] + 234 + 200 * depth + VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] < alpha)
-                continue;
-#endif
 
             // Set this as a dummy value to drop straight into ZWS if we don't do LMR
             score = beta;
@@ -373,7 +346,7 @@ struct Thread {
                 return DRAW;
 
             // Update root moves nodes count
-            if (!id && !ply)
+            if (root)
                 nodes_table[move & 4095] += nodes - nodes_start;
 
             // Update score
@@ -389,7 +362,7 @@ struct Thread {
                 bound = BOUND_EXACT;
 
                 // Update pv
-                if (!id && !ply)
+                if (root)
                     BEST_MOVE = move;
             }
 
@@ -407,7 +380,7 @@ struct Thread {
                     i32 bonus = min(200 * depth - 60, 1715) + (stack_eval[ply] <= best) * 160;
 
                     // Reward the cutoff first, then penalize earlier moves in search order.
-                    for (i32 k = 0; k <= searched_count; k++) {
+                    for (i32 k = 0; k < legals; k++) {
                         i32 m = k ? move_list[k - 1] : move,
                             delta = k ? -bonus : bonus,
                             piece = board.board[move_from(m)],
@@ -427,9 +400,10 @@ struct Thread {
                 break;
             }
 
-            // Only the suffix after i is still needed for move selection.
+            // Reuse the consumed prefix for legal moves in search order.
+            // The current move is already included in legals.
             if (depth) {
-                move_list[searched_count++] = move;
+                move_list[legals - 1] = move;
                 quiet_count += is_quiet;
             }
         }
@@ -439,19 +413,33 @@ struct Thread {
         if (!legals && depth) return DRAW;
 
         // Update corrhist
-        if (!board.checkers && (!bound || board.quiet(tt.move)) && bound != best < stack_eval[ply]) {
+        if (depth && !board.checkers && (!bound || board.quiet(tt.move)) && bound != best < stack_eval[ply]) {
             i32 bonus = clamp((best - stack_eval[ply]) * depth, -596, 596) * 7;
 
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_PAWN] % CORRHIST_SIZE], bonus);
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_WHITE] % CORRHIST_SIZE], bonus);
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_BLACK] % CORRHIST_SIZE], bonus);
+#ifdef OB_FULL
+            // The null-move sentinel is shared across unrelated positions.
+            if (stack_conthist[ply + 3] != conthist[WHITE_PAWN])
+                update_history(stack_conthist[ply + 3][0][0][0], bonus);
+            if (stack_conthist[ply + 2] != conthist[WHITE_PAWN])
+                update_history(stack_conthist[ply + 2][0][1][0], bonus);
+#else
             update_history(stack_conthist[ply + 3][0][0][0], bonus);
             update_history(stack_conthist[ply + 2][0][1][0], bonus);
+#endif
         }
 
         // Update transposition
         if (!excluded)
+#ifdef OB
+            slot.store({i16(board.hash), tt.move,
+                        i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)),
+                        u8(min(depth, 255)), u8(bound)});
+#else
             TTABLE[board.hash >> TT_SHIFT] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound) };
+#endif
 
         return best;
     }
@@ -462,8 +450,9 @@ struct Thread {
     null start(i32 ID) {
         #define MAX_DEPTH 256
 #endif
-        id = ID;
 #ifdef OB
+        id = ID;
+        int stable = 0, previous_move = MOVE_NONE, previous_score = 0;
         nodes = 0;
         if (!id)
             fill_n(nodes_table, 4096, 0);
@@ -501,63 +490,71 @@ struct Thread {
                     break;
 
                 // Scale delta
-#ifdef OB
-#ifndef CHECK_MINI
+#ifdef OB_FULL
                 delta += delta / 3 + 4;
-#endif
-#endif
-
+#else
                 board.trend = clamp(board.stm ? -score : score, -81, 81);
+#endif
             }
 
             // An interrupted search returns DRAW, not a completed score.
             if (STOP)
                 break;
 
+#ifdef OB_FULL
+            board.trend = clamp(board.stm ? -score : score, -81, 81);
+#endif
             // Print info
-#ifdef OB_MINI
+#ifdef OB
             if (!id && !BENCH) {
-                cout << "info ";
-                cout << "depth " << depth << " ";
-                cout << "score ";
+                osyncstream info(cout);
+                info << "info depth " << depth << " score ";
+                if (score >= WIN) info << "mate " << (INF - score + 1) / 2;
+                else if (score <= -WIN) info << "mate " << (-INF - score) / 2;
+                else info << "cp " << score;
+                u64 elapsed = max(now() - TIME_START, u64(1));
+                info << " nodes " << nodes << " nps " << nodes * 1000 / elapsed
+                     << " pv " << move_str(BEST_MOVE) << endl;
 
-                if (score >= WIN) {
-                    cout << "mate " << i32((INF - score + 1) / 2) << " ";
-                }
-                else if (score <= -WIN) {
-                    cout << "mate " << i32((-INF - score) / 2) << " ";
-                }
-                else {
-                    cout << "cp " << score << " ";
-                }
-
-                cout << "nodes " << nodes << " ";
-                cout << "nps " << u64(nodes * 1000 / max(now() - TIME_START, u64(1))) << " ";
-                cout << "pv ",
-                cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(move_promo(BEST_MOVE) ? 'q' : 32) << endl;
+                // Extend after a score loss, spend less on a stable move.
+                stable = BEST_MOVE == previous_move ? stable + 1 : 0;
+                double scale = 2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes;
+                if (stable >= 3) scale *= 0.8;
+                if (depth > 1 && score < previous_score - 30) scale *= 1.5;
+                previous_score = score;
+                previous_move = BEST_MOVE;
+                if (time_up(LIMITS.hard) ||
+                    (LIMITS.soft != UINT64_MAX && time_up(LIMITS.soft * scale)))
+                    STOP = true;
             }
 #else
-            if (!id)
-                cout << "info depth " << depth << " score cp " << score << " pv ",
-                cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(move_promo(BEST_MOVE) ? 'q' : 32) << endl;
+#ifdef OB_MINI
+            if (!BENCH)
 #endif
-
-            // Check time
-            if (!id && now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
+            cout << "info depth " << depth << " score cp " << score << " pv ",
+                cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(move_promo(BEST_MOVE) ? 'q' : 32) << endl;
+            if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
                 STOP++;
+#endif
 
             if (STOP)
                 break;
         }
 
         // Return best move
-#ifdef OB_MINI
-        if (!id && !BENCH)
+#ifdef OB
+        if (!id && !BENCH) {
+            CLOCK_START.wait(0);
+            STOP = true;
+            // A partial iteration may have replaced BEST_MOVE before stopping.
+            osyncstream(cout) << "bestmove " << move_str(previous_move ? previous_move : BEST_MOVE) << endl;
+        }
 #else
-        if (!id)
+#ifdef OB_MINI
+        if (!BENCH)
 #endif
-            STOP++,
             cout << "bestmove ",
             cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(move_promo(BEST_MOVE) ? 'q' : 32) << endl;
+#endif
     }
 };

@@ -26,8 +26,13 @@ uci
 isready
 ucinewgame
 position startpos
-go wtime 30000 btime 30000
+go wtime 30000 btime 30000 winc 200 binc 200
 ```
+
+The full engine accepts `movestogo` with the clocks. For analysis, try
+`go depth 12`, `go nodes 100000`, `go movetime 500` (milliseconds), or
+`go infinite`. Send `stop` to interrupt a search. A `go ponder` search starts
+its clock on `ponderhit`. Hash sizes are in MiB. Threads range from 1 to 128.
 
 Wait for `bestmove` before sending the next position. Send `ucinewgame` between
 games to clear the transposition table and move histories. Quark implements
@@ -36,12 +41,12 @@ a subset of UCI and generates only queen promotions.
 ## Mini and tests
 
 On Linux, `make mini` builds `quark-mini` using Bash and xz. The launcher
-compiles the embedded source with g++ at startup. Mini preserves the original
-4 KiB engine. The performance changes described above apply to the full build.
+compiles the embedded source with g++ at startup. Mini retains the smaller UCI
+interface and accepts clocks in the order `go wtime 30000 btime 30000`.
 
-Run `make check` to test move generation, compare mini against a reference
-build, and verify the 4 KiB size limit. See the [experiment log](docs/EXPERIMENTS.md)
-for benchmarks and match results.
+Run `make check` with Python 3 installed to test move generation and UCI,
+compare mini against a reference build, and verify the 4 KiB size limit.
+See the [experiment log](docs/EXPERIMENTS.md) for benchmarks and match results.
 
 ## Acknowledgments
 

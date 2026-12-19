@@ -12,6 +12,13 @@ using HTable = i16[12][64];
 #define OB
 #define OB_MINI
 
+// Search and evaluation changes that would alter mini's reference tree.
+#ifdef OB
+#ifndef CHECK_MINI
+#define OB_FULL
+#endif
+#endif
+
 #ifdef OB
 #if defined(__BMI2__)
 #include <immintrin.h>
@@ -139,16 +146,10 @@ using HTable = i16[12][64];
 #define STACK_SIZE 264
 
 #ifdef OB
-    i32 TT_BITS = 20;
-    i32 TT_SHIFT = 64 - TT_BITS;
+    i32 THREADS = 1;
 #else
     #define TT_BITS 20
     #define TT_SHIFT 44
-#endif
-
-#ifdef OB
-    i32 THREADS = 1;
-#else
     #define THREADS 1
 #endif
 
@@ -156,7 +157,11 @@ using HTable = i16[12][64];
 u64 now() {
     timespec t;
     clock_gettime(1, &t);
+#ifdef OB
+    return u64(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+#else
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+#endif
 }
 
 // Move
@@ -182,7 +187,8 @@ i32 move_promo(i32 move) {
 #define BSWAP byteswap
 
 #ifdef OB
-i32 REDt[64][64];
+u8 REDt[64][64];
+u8 CASTLE_MASK[64];
 u64 EVASIONS[64][64];
 struct AttackTable {
     u64 knight, king, white_pawns, black_pawns;
@@ -294,8 +300,34 @@ struct TTEntry {
         score;
     u8 depth,
         bound;
-} *TTABLE = (TTEntry*)calloc(1ull << TT_BITS, 8);
+#ifdef OB
+};
+#include "tt.h"
 atomic<i32> STOP;
+#else
+} *TTABLE = (TTEntry*)calloc(1ull << TT_BITS, 8);
+i32 STOP;
+#endif
+
+#ifdef OB
+#include "search_limits.h"
+
+string move_str(i32 move) {
+    if (move == MOVE_NONE) return "0000";
+    string str;
+
+    str += 97 + move_from(move) % 8;
+    str += 49 + move_from(move) / 8;
+    str += 97 + move_to(move) % 8;
+    str += 49 + move_to(move) / 8;
+
+    if (move_promo(move)) {
+        str += " nbrq"[move_promo(move)];
+    }
+
+    return str;
+}
+#endif
 
 #ifdef OB
 void print_bitboard(u64 bitboard) {

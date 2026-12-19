@@ -1,26 +1,15 @@
 #include "search.cpp"
 #include <cassert>
 
+#ifdef OB
+#include "uci.h"
+#endif
+
 #ifdef OB_TEST
 #include "../tests/regression.cpp"
 #endif
 
 #ifdef OB
-string move_str(i32 move) {
-    string str;
-
-    str += 97 + move_from(move) % 8;
-    str += 49 + move_from(move) / 8;
-    str += 97 + move_to(move) % 8;
-    str += 49 + move_to(move) / 8;
-
-    if (move_promo(move)) {
-        str += " nbrq"[move_promo(move)];
-    }
-
-    return str;
-}
-
 u64 perft(Board& board, i32 depth, bool is_root = FALSE) {
     if (depth <= 0) {
         return 1;
@@ -126,6 +115,10 @@ i32 main() {
         DIAG[0][i % 64 ^ 56] = BSWAP(DIAG[1][i % 64] = ray(1ull << i % 64, 0, se) | ray(1ull << i % 64, 0, nw));
 
 #ifdef OB
+    CASTLE_MASK[H1] = CASTLED_WK;
+    CASTLE_MASK[A1] = CASTLED_WQ;
+    CASTLE_MASK[H8] = CASTLED_BK;
+    CASTLE_MASK[A8] = CASTLED_BQ;
     for (i32 sq = 0; sq < 64; sq++) {
         u64 bit = 1ull << sq;
         auto& table = ATTACKS[sq];
@@ -168,7 +161,7 @@ i32 main() {
                 // Subsets in ascending order correspond to consecutive PEXT indices.
                 u64 occ = 0;
                 do {
-                    assert(next < end(SLIDERS));
+                    if (next == end(SLIDERS)) abort();
                     *next++ = attacks(occ);
                     occ = (occ - mask) & mask;
                 } while (occ);
@@ -182,7 +175,7 @@ i32 main() {
                 return hyperbola(bit, occ, bit ^ file) | ray(bit, occ, east) | ray(bit, occ, west);
             });
         }
-        assert(next == end(SLIDERS));
+        if (next != end(SLIDERS)) abort();
     }
 #endif
 #endif
@@ -234,19 +227,12 @@ i32 main() {
     }
 #endif
 
-    // Uci
+#ifdef OB
+    return uci();
+#else
+    // Mini UCI
     string token;
     cin >> token;
-
-#ifdef OB
-    // Retain each worker's move ordering and correction history within a game.
-    vector<Thread> engines;
-    cout << "id name Quark" << endl;
-    cout << "id author Quark contributors" << endl;
-    cout << "option name Hash type spin default 8 min 1 max 67108864" << endl;
-    cout << "option name Threads type spin default 1 min 1 max 2048" << endl;
-#endif
-
     cout << "uciok\n";
 
     for (; getline(cin, token);) {
@@ -256,53 +242,12 @@ i32 main() {
         // Uci isready
         if (token[0] == 'i')
             cout << "readyok\n";
-#ifdef OB
-        // Uci ucinewgame
-        else if (token[0] == 'u') {
-            engines.clear();
-            memset(TTABLE, 0, sizeof(TTEntry) * (1ull << TT_BITS));
-        }
-        // Uci setoption
-        else if (token[0] == 's') {
-            tokens >> token >> token;
-
-            if (token == "Hash") {
-                u64 tt_size;
-
-                tokens >> token >> tt_size;
-
-                tt_size *= 1024 * 1024 / sizeof(TTEntry);
-
-                TT_BITS = 63 - __builtin_clzll(tt_size);
-                TT_SHIFT = 64 - TT_BITS;
-
-                free(TTABLE);
-
-                TTABLE = (TTEntry*)calloc(1ull << TT_BITS, sizeof(TTEntry));
-            }
-
-            if (token == "Threads") {
-                tokens >> token >> THREADS;
-                engines.clear();
-            }
-        }
-#endif
         // Uci position
         else if (token[0] == 'p') {
             VISITED_COUNT = 0;
             BOARD.startpos();
 
-#ifdef OB
-            tokens >> token;
-
-            if (token[0] == 'f') {
-                BOARD.from_fen(tokens);
-            }
-
-            tokens >> token;
-#else
             tokens >> token >> token;
-#endif
 
             for (; tokens >> token;)
                 BEST_MOVE = move_make(token[0] + token[1] * 8 - 489, token[2] + token[3] * 8 - 489, token[4] % 35 * 5 % 6),
@@ -312,67 +257,18 @@ i32 main() {
         }
         // Uci go
         else if (token[0] == 'g') {
-#ifdef OB
-            u64 time = 1ull << 32;
-
-            while (tokens >> token) {
-                if (token == "wtime" && BOARD.stm == WHITE) {
-                    tokens >> time;
-                }
-
-                if (token == "btime" && BOARD.stm == BLACK) {
-                    tokens >> time;
-                }
-            }
-
-            TIME_LIMIT = time;
-#else
             tokens >> token >> TIME_LIMIT;
 
             if (BOARD.stm)
                 tokens >> token >> TIME_LIMIT;
-#endif
 
             STOP = FALSE;
             TIME_START = now();
             TIME_SOFT = TIME_LIMIT / 20;
             TIME_LIMIT = TIME_START + TIME_LIMIT / 2;
 
-#ifdef OB
-            engines.resize(THREADS);
-            vector<jthread> threads(THREADS);
-
-            for (i32 id = 0; id < THREADS; id++)
-                threads[id] = jthread([&engines, id] { engines[id].start(id); });
-
-            bool is_quitting = false;
-
-            if (time == 1ull << 32) {
-                while (getline(cin, token)) {
-                    if (token == "stop") {
-                        break;
-                    }
-
-                    if (token == "quit") {
-                        is_quitting = true;
-                        break;
-                    }
-
-                    if (token == "isready") {
-                        cout << "readyok" << endl;
-                    }
-                }
-
-                STOP++;
-            }
-
-            if (is_quitting) {
-                break;
-            }
-#else
             // Mini always runs one search and waits for it to finish.
             Thread{}.start(0);
-#endif
         }
         // Uci quit
         else if (token[0] == 'q')
@@ -380,4 +276,5 @@ i32 main() {
     }
 
     free(TTABLE);
+#endif
 };

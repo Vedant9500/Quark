@@ -341,28 +341,16 @@ inline bool is_function(const std::vector<std::string>& tokens, size_t index)
 // Get name
 inline std::string get_name(size_t index)
 {
-    const std::string CHARACTERS_1 = "etaoinsrhdlucmfywgpbvkxqjzETAOINSRHDLUCMFYWGPBVKXQJZ_";
-    const std::string CHARACTERS_2 = "etaoinsrhdlucmfywgpbvkxqjzETAOINSRHDLUCMFYWGPBVKXQJZ_0123456789";
+    // Identifier order affects LZMA contexts. This permutation was selected
+    // by comparing compressed mini builds after swapping pairs of letters.
+    static constexpr std::string_view alphabet =
+        "etriqnsxlfNpJydukhvgOPFaLowUjRXCSmQbTHZKDYzcAVEBGMIW_0123456789";
+    constexpr auto letters = alphabet.size() - 10;
 
     // Init all 1 letter, 2 letters names
-    std::vector<std::string> NAMES;
-
-    for (auto c : CHARACTERS_1) {
-        NAMES.push_back(std::string { c });
-    }
-
-    for (auto c1 : CHARACTERS_1) {
-        for (auto c2 : CHARACTERS_2) {
-            std::string name;
-
-            name.push_back(c1);
-            name.push_back(c2);
-
-            NAMES.push_back(name);
-        }
-    }
-
-    return NAMES[index];
+    if (index < letters) return {alphabet[index]};
+    index -= letters;
+    return {alphabet[index / alphabet.size()], alphabet[index % alphabet.size()]};
 };
 
 // Unifiy all the source code files into one

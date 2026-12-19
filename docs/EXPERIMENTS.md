@@ -3,6 +3,63 @@
 These experiments measure single-thread search speed and playing strength while keeping
 the mini executable within 4,096 bytes. Results are from December 19, 2026.
 
+## Phase 5 · Pawn cache, search and time management
+
+Against `be9dd68`, the native build scored **57.75%** in 200 games at
+1+0.01. Fastchess reported **+54.29 ± 38.93 Elo**. All games ended in
+mate or a draw. No best-move/PV mismatch warnings came from the new build.
+The result measures the combined changes, including clock allocation.
+
+### Matches
+
+Fastchess alpha 1.8.3, one thread and 16 MiB per engine, six games in
+parallel. Each row used the same 100 openings as phase 3, once in each color.
+The final match overlapped some builds and correctness checks. Results at
+longer clocks and on independent openings remain unverified.
+
+| Candidate | Opponent | Wins | Draws | Losses | Score |
+|---|---|---:|---:|---:|---:|
+| Initial cache, correctness and clock changes | `be9dd68` | 79 | 69 | 52 | 56.75% |
+| Two entries per hash bucket | Same build without buckets, both keeping the last completed PV | 62 | 82 | 56 | 51.50% |
+| Fixed-point reductions with cut-node and improving adjustments | Two-entry table | 49 | 88 | 63 | 46.50% |
+| Score remaining moves after the hash move | Two-entry table | 73 | 68 | 59 | 53.50% |
+| Final combined build | `be9dd68` | 84 | 63 | 53 | 57.75% |
+
+The two-entry table and delayed scoring results individually include zero
+within Fastchess's reported Elo intervals. Delayed scoring allows history
+updates during the first search to affect subsequent move ordering.
+The hash move must appear in the generated list before it gets priority.
+The fixed-point reduction trial searched only 5,593,060 bench nodes and
+lost its match, so the original reduction formula stays.
+
+### Speed and size
+
+Ryzen 7 7840HS, GCC 16.2.1, native makefile flags. Eight alternating runs
+per build on logical CPU 6 with no concurrent match.
+
+| Build | Bench nodes | Median NPS |
+|---|---:|---:|
+| `be9dd68` | 6,258,791 | 4,035,352 |
+| Final | 7,457,099 | 4,035,228 |
+
+Throughput was flat. The final search visits 19.1% more nodes for the
+same bench depth. The earlier evaluation and lookup changes alone kept
+6,258,791 nodes and raised median throughput 6.9% in a separate eight-run
+comparison. The final pawn cache stores both colors in one 32-byte entry.
+The 1,024 entries occupy 32 KiB per worker, down from 48 KiB. Only the
+king-distance bonuses need recalculating when a king moves.
+
+Two other trials stayed out. A separate quiescence specialization measured
+1.4% slower than its control. Integer quiet-move scoring with a final
+division by ten changed the tree from 6,258,791 to 6,058,677 nodes.
+Rounding can affect move ordering even when the weights look equivalent.
+
+Mini shrank from 4,096 to 4,069 bytes. It shares the legal move count with
+the history update loop, omits worker synchronization and uses a name order
+selected for LZMA compression. Mini and its parity build both searched
+6,321,439 nodes. The full native and x86-64 v1 builds agreed on bench and
+depth-5 perft. UBSan passed the native bench, depth-5 perft and UCI tests.
+
 ## Phase 4 · Check evasions and search throughput
 
 The profile pointed to transposition table reads and move selection. The full
