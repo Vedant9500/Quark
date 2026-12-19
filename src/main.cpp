@@ -1,6 +1,10 @@
 #include "search.cpp"
 #include <cassert>
 
+#ifdef OB_TEST
+#include "../tests/regression.cpp"
+#endif
+
 #ifdef OB
 string move_str(i32 move) {
     string str;
@@ -197,6 +201,11 @@ i32 main() {
         }
 #endif
 
+#ifdef OB_TEST
+    if (argc > 1 && string(argv[1]) == "test")
+        return regression_tests();
+#endif
+
 #ifdef OB_MINI
     // Bench
     if (argc > 1 && std::string(argv[1]) == "bench") {
@@ -332,18 +341,10 @@ i32 main() {
 #ifdef OB
             engines.resize(THREADS);
             vector<jthread> threads(THREADS);
-#else
-            jthread threads[THREADS];
-#endif
 
             for (i32 id = 0; id < THREADS; id++)
-#ifdef OB
                 threads[id] = jthread([&engines, id] { engines[id].start(id); });
-#else
-                threads[id] = jthread([=] { Thread{}.start(id); });
-#endif
 
-#ifdef OB
             bool is_quitting = false;
 
             if (time == 1ull << 32) {
@@ -368,6 +369,9 @@ i32 main() {
             if (is_quitting) {
                 break;
             }
+#else
+            // Mini always runs one search and waits for it to finish.
+            Thread{}.start(0);
 #endif
         }
         // Uci quit

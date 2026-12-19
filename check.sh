@@ -26,7 +26,8 @@ check_perft 228 3 'k7/8/8/8/8/5n2/8/4K3 w - - 0 1'
 # illegal evasions earlier can change the selection order of equal scores.
 reference=$(mktemp)
 trap 'rm -f "$reference"' EXIT
-g++ -DCHECK_MINI -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
+g++ -DOB_TEST -DCHECK_MINI -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
+"$reference" test
 nodes=$("$reference" bench | awk 'END{print $1}')
 mini_nodes=$(./quark-mini-bench bench | awk 'END{print $1}')
 if [ -z "$nodes" ] || [ "$nodes" != "$mini_nodes" ]; then

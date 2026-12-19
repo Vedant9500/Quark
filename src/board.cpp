@@ -178,8 +178,7 @@ struct Board {
         hash ^= KEYS[PIECE_NONE][enpassant];
 
         if (piece < WHITE_KNIGHT && to == enpassant)
-            edit(to ^ 8, PIECE_NONE),
-            hash ^= KEYS[PIECE_NONE][enpassant];
+            edit(to ^ 8, PIECE_NONE);
 
         enpassant = piece < WHITE_KNIGHT && abs(from - to) == 16 ? to ^ 8 : SQUARE_NONE;
 
@@ -248,11 +247,7 @@ struct Board {
             targets = is_all ? ~colors[stm] : colors[!stm],
             pawns = pieces[PAWN] & colors[stm],
             pawns_push = (stm ? south(pawns) : north(pawns)) & ~occupied & (is_all ? ~0ull : 0xff000000000000ff),
-#ifdef OB
             pawns_targets = colors[!stm] | (enpassant < SQUARE_NONE ? 1ull << enpassant : 0);
-#else
-            pawns_targets = colors[!stm] | u64(enpassant < SQUARE_NONE) << enpassant;
-#endif
 
 #ifdef OB
         u64 king_targets = targets;

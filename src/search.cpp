@@ -26,13 +26,11 @@ struct Thread {
             best = -INF,
             is_improving = FALSE,
             quiet_count = 0,
-            noisy_count = 0,
+            searched_count = 0,
             legals = 0,
             bound = BOUND_UPPER,
             move_scores[MAX_MOVE],
-            move_list[MAX_MOVE],
-            quiet_list[MAX_MOVE],
-            noisy_list[MAX_MOVE];
+            move_list[MAX_MOVE];
 
         // Clamp depth for qsearch
         if (depth < 0)
@@ -235,7 +233,7 @@ struct Thread {
                 depth_next = depth - 1;
 
             // Start nodes count
-            u64 nodes_start = nodes;
+            u64 nodes_start = !id && !ply ? nodes : 0;
 
             // Quiet pruning and SEE pruning in qsearch
             if (!depth && best > -WIN && move_scores[i] < 1e6)
@@ -286,9 +284,12 @@ struct Thread {
 #endif
 
             // Make
+            if (move == excluded)
+                continue;
+
             Board child = board;
 
-            if (move == excluded || child.make(move))
+            if (child.make(move))
                 continue;
 
             // Singular extension
@@ -343,11 +344,13 @@ struct Thread {
                     // Cutoff count
                     (cutoff_count[ply + 1] > 3);
 
-                if (reduction > 0)
-                    score = -search(child, -alpha - 1, -alpha, ply + 1, depth_next - reduction),
+                if (reduction > 0) {
+                    score = -search(child, -alpha - 1, -alpha, ply + 1, depth_next - reduction);
 
-                    // Shallower and deeper search
-                    depth_next += (score > best + 50) - (score < best + 7 && reduction > 1);
+                    // Adjust depth only for a re-search.
+                    if (score > alpha)
+                        depth_next += (score > best + 50) - (score < best + 7 && reduction > 1);
+                }
             }
 
             // Zero window search (don't do it for qsearch)
@@ -366,7 +369,7 @@ struct Thread {
                 return DRAW;
 
             // Update root moves nodes count
-            if (!ply)
+            if (!id && !ply)
                 nodes_table[move & 4095] += nodes - nodes_start;
 
             // Update score
@@ -399,42 +402,32 @@ struct Thread {
                     // History bonus
                     i32 bonus = min(200 * depth - 60, 1715) + (stack_eval[ply] <= best) * 160;
 
-                    if (is_quiet) {
-                        // Update quiet history
-                        update_history(qhist[board.stm][move & 4095], bonus),
-                        update_history(stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)], bonus),
-                        update_history(stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)], bonus),
-                        update_history(stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)], bonus);
+                    // Reward the cutoff first, then penalize earlier moves in search order.
+                    for (i32 k = 0; k <= searched_count; k++) {
+                        i32 m = k ? move_list[k - 1] : move,
+                            delta = k ? -bonus : bonus,
+                            piece = board.board[move_from(m)],
+                            to = move_to(m);
 
-                        bonus = -bonus;
-
-                        // Add penalty to visited quiet moves
-                        for (i32 k = 0; k < quiet_count; k++)
-                            move = quiet_list[k],
-                            update_history(qhist[board.stm][move & 4095], bonus),
-                            update_history(stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)], bonus),
-                            update_history(stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)], bonus),
-                            update_history(stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)], bonus);
-
-                        bonus = -bonus;
+                        if (!board.quiet(m))
+                            update_history(nhist[board.board[to] / 2 % TYPE_NONE][piece][to], delta);
+                        else if (is_quiet) {
+                            update_history(qhist[board.stm][m & 4095], delta);
+                            update_history(stack_conthist[ply][0][piece][to], delta);
+                            update_history(stack_conthist[ply + 2][0][piece][to], delta);
+                            update_history(stack_conthist[ply + 3][0][piece][to], delta);
+                        }
                     }
-                    else
-                        // Update noisy history
-                        update_history(nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)], bonus);
-
-                    bonus = -bonus;
-
-                    // Add penalty to visited noisy moves
-                    for (i32 k = 0; k < noisy_count; k++)
-                        move = noisy_list[k],
-                        update_history(nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)], bonus);
                 }
 
                 break;
             }
 
-            // Push visited moves
-            (is_quiet ? quiet_list[quiet_count++] : noisy_list[noisy_count++]) = move;
+            // Only the suffix after i is still needed for move selection.
+            if (depth) {
+                move_list[searched_count++] = move;
+                quiet_count += is_quiet;
+            }
         }
 
         // Return mate score
@@ -468,17 +461,17 @@ struct Thread {
         id = ID;
 #ifdef OB
         nodes = 0;
-        fill_n(nodes_table, 4096, 0);
+        if (!id)
+            fill_n(nodes_table, 4096, 0);
         cutoff_count[0] = 0;
 #endif
         i32 score = 0;
         Board board = BOARD;
 
+        stack_conthist[0] = stack_conthist[1] = stack_conthist[2] = stack_conthist[3] = &conthist[WHITE_PAWN][B1];
+
         // Iterative deepening
         for (i32 depth = 1; depth < MAX_DEPTH; depth++) {
-            // Clear stack
-            stack_conthist[0] = stack_conthist[1] = stack_conthist[2] = stack_conthist[3] = &conthist[WHITE_PAWN][B1];
-
             // Aspiration window
             i32 delta = 9,
                 alpha = score - delta,
@@ -488,6 +481,9 @@ struct Thread {
             for (;;) {
                 // Search
                 score = search(board, alpha, beta, 0, max(depth - reduction, 1), TRUE);
+
+                if (STOP)
+                    break;
 
                 // Update window
                 if (score <= alpha)
@@ -509,6 +505,10 @@ struct Thread {
 
                 board.trend = clamp(board.stm ? -score : score, -81, 81);
             }
+
+            // An interrupted search returns DRAW, not a completed score.
+            if (STOP)
+                break;
 
             // Print info
 #ifdef OB_MINI
