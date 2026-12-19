@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+
+make quark mini-bench
+./quark bench
+check_perft() {
+    expected=$1
+    shift
+    actual=$(./quark perft "$@" | awk 'END{print $1}')
+    if [ "$actual" != "$expected" ]; then
+        echo "perft $* returned $actual, expected $expected" >&2
+        exit 1
+    fi
+}
+check_perft 197281 4
+check_perft 4865609 5
+# En passant capturing a checker, and en passant exposing a rook.
+check_perft 217 3 'k7/8/8/3pP3/4K3/8/8/8 w - d6 0 1'
+check_perft 743 3 'k7/8/8/2KpP2r/8/8/8/8 w - d6 0 1'
+# Double check, double push blocking a rook, and a knight check.
+check_perft 263 3 'k3r3/8/8/8/1b6/8/8/4K3 w - - 0 1'
+check_perft 506 3 '8/3p4/8/k6R/8/8/8/K7 b - - 0 1'
+check_perft 228 3 'k7/8/8/8/8/5n2/8/4K3 w - - 0 1'
+
+# Match mini's aspiration window and pseudo-legal move generation. Filtering
+# illegal evasions earlier can change the selection order of equal scores.
+reference=$(mktemp)
+trap 'rm -f "$reference"' EXIT
+g++ -DCHECK_MINI -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
+nodes=$("$reference" bench | awk 'END{print $1}')
+mini_nodes=$(./quark-mini-bench bench | awk 'END{print $1}')
+if [ -z "$nodes" ] || [ "$nodes" != "$mini_nodes" ]; then
+    echo "Minified bench $mini_nodes does not match reference bench $nodes" >&2
+    exit 1
+fi
+echo "Mini and reference bench both searched $nodes nodes"
+
+make tcec mini
+wc -c quark-tcec quark-mini
+test "$(wc -c < quark-mini)" -le 4096

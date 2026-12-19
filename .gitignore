@@ -1,0 +1,21 @@
+# Engine binaries and generated mini sources
+/quark
+/quark.exe
+/quark-mini
+/quark-mini-bench
+/quark-mini-bench.exe
+/quark-tcec
+/quark-linux-x86-64*
+/quark-win-x86-64*.exe
+/mini
+/mini.exe
+/mini.cpp
+/tune
+/tune.exe
+/checkpoint.txt
+
+# Local tests and release archives
+__pycache__/
+*.pyc
+/quark-source.zip
+/quark.bundle
