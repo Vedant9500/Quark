@@ -3,6 +3,42 @@
 These experiments measure single-thread search speed and playing strength while keeping
 the mini executable within 4,096 bytes. Results are from December 19, 2026.
 
+## Phase 7 · Overlap evaluation with the transposition table read
+
+The full engine searched **9.3% more nodes per second** with the same
+6,342,186 bench nodes. Median throughput rose from 4,042,184 NPS at
+`a8a40cd` to 4,419,641 NPS. The new build was faster in all ten pairs.
+I ran `taskset -c 6 python3 scripts/bench.py --runs 10` with the two
+native binaries on a Ryzen 7 7840HS, GCC 16.2.1, with no concurrent match.
+
+`Board::make()` already requests the child table entry. Previously the
+search waited for the probe before evaluating the board. It now uses that
+wait to compute the raw score unless the side to move is in check. A table
+cutoff still skips correction history and the write to `stack_eval`.
+This cost 479,135 extra evaluations on top of 5,609,771 in the baseline.
+
+Separate timer profiles sampled the instruction pointer about every 51 µs
+and used GCC debug information to include inlined calls. On the baseline,
+evaluation took 21.9% of samples, the table probe 19.6% and move scoring
+15.3%. The non-pawn piece loop accounted for 72% of evaluation samples.
+With early evaluation, the probe fell to 10.5% and evaluation rose to
+25.9%. A separate 4,096-entry evaluation cache added 64 KiB per worker
+and only about 2% over early evaluation in a four-run trial. I left it out.
+
+With 16 MiB of hash and one thread, both builds returned identical scores,
+best moves and node counts at each depth through 12 on the 100 phase 3
+openings, totaling 12,371,747 nodes each. The x86-64 v1 builds also agreed
+at 6,451,384 bench nodes. The native UBSan bench and `make check` passed.
+Mini remained byte-for-byte identical at 4,088 bytes.
+
+Against `a8a40cd`, the new build scored **69 wins, 66 draws and 65 losses**
+at 1+0.01. Fastchess reported **+6.95 ± 37.12 Elo**, leaving the strength
+change unresolved. The match used the phase 5 setup with colors reversed
+for each opening. All games ended normally. On the first move from each
+opening, the new build reached a mean depth of 12.69 in 57.77 ms versus
+12.51 in 57.89 ms. It searched deeper in 17 positions, matched depth in
+82 and finished shallower in one.
+
 ## Phase 6 · Draw rules, promotions and king evaluation
 
 The first full build with all five fixes scored **54 wins, 88 draws and

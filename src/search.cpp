@@ -81,8 +81,10 @@ struct Thread {
             return DRAW;
 #endif
 
-        // Probe transposition table
 #ifdef OB
+        // Evaluate while the TT prefetch from make() is in flight. A TT
+        // cutoff can discard this work, so leave history lookups until later.
+        const i32 static_eval = board.checkers ? 0 : board.eval();
         TTProbe slot(board.hash);
         TTEntry tt = slot.entry;
 #else
@@ -106,8 +108,11 @@ struct Thread {
         
         // Check guard
         if (!board.checkers) {
-            // Get eval
+#ifdef OB
+            eval = stack_eval[ply] = static_eval +
+#else
             eval = stack_eval[ply] = board.eval() +
+#endif
                 // Pawn corrhist
                 corrhist[board.stm][board.hash_corrhist[HASH_PAWN] % CORRHIST_SIZE] / 105 +
                 // Non-pawn corrhist
