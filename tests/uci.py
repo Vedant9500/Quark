@@ -42,6 +42,27 @@ def check(engine):
     send("go movetime 25")
     until("bestmove")
 
+    def search(position, depth=3):
+        send("ucinewgame")
+        send("position fen " + position)
+        send(f"go depth {depth}")
+        return until("bestmove")
+
+    # Returning to h8 once is still losing. Returning twice secures the draw.
+    rook = "7k/8/8/8/8/8/8/K2R4 w - - 0 1 moves a1b1 h8g8 b1a1"
+    reply = search(rook, 7)
+    assert "score cp -" in reply[-2], reply
+    repeat = rook + " g8h8 a1b1 h8g8 b1a1"
+    reply = search(repeat, 7)
+    assert "score cp 0 " in reply[-2] and reply[-1] == "bestmove g8h8", reply
+    assert "score cp 0 " in search(repeat + " g8h8")[-2]
+
+    reply = search("bn6/kpP5/p7/2K5/8/8/8/8 w - - 0 1")
+    assert "score mate 1 " in reply[-2] and reply[-1] == "bestmove c7c8n", reply
+    reply = search("7k/8/8/8/2B5/8/8/K7 w - - 0 1")
+    assert "score cp 0 " in reply[-2] and reply[-1] != "bestmove 0000", reply
+
+    send("position startpos")
     send("setoption name Hash value 3")
     send("setoption name Threads value 2")
     for limit in ("infinite", "wtime 60000 btime 60000"):

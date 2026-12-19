@@ -3,6 +3,24 @@
 These experiments measure single-thread search speed and playing strength while keeping
 the mini executable within 4,096 bytes. Results are from December 19, 2026.
 
+## Phase 6 · Draw rules, promotions and king evaluation
+
+The first full build with all five fixes scored **54 wins, 88 draws and
+58 losses** against `0ba409f` at 1+0.01. Fastchess reported **−6.95 ± 28.94
+Elo**. The match used the phase 5 setup and openings. It preceded the final
+code compaction. Both builds of the candidate searched 6,342,186 native
+bench nodes. The result leaves the strength change unresolved.
+
+The full native and x86-64 v1 builds both reached 4,865,609 nodes at
+start-position perft depth 5. The v1 bench searched 6,451,384 nodes.
+Compiling the native build with `-ffp-contract=off` reproduced that count.
+Use the same target and floating-point flags for node comparisons.
+
+Mini and its reference both searched 7,121,565 nodes. Mini uses the
+halfmove clock to index game history, shares the repetition, promotion
+and king evaluation fixes, and omits the TT prefetch to fit in 4,088 bytes.
+Legal en passant hashing and insufficient-material detection are full-only.
+
 ## Phase 5 · Pawn cache, search and time management
 
 Against `be9dd68`, the native build scored **57.75%** in 200 games at

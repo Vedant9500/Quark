@@ -36,7 +36,9 @@ its clock on `ponderhit`. Hash sizes are in MiB. Threads range from 1 to 128.
 
 Wait for `bestmove` before sending the next position. Send `ucinewgame` between
 games to clear the transposition table and move histories. Quark implements
-a subset of UCI and generates only queen promotions.
+a subset of UCI. Both builds generate all four promotions and count three
+occurrences for a repetition draw during search. The full engine also detects
+insufficient material and hashes en passant only when a legal capture exists.
 
 ## Mini and tests
 

@@ -15,6 +15,9 @@ check_perft() {
 }
 check_perft 197281 4
 check_perft 4865609 5
+# Quiet and capture promotions for each color.
+check_perft 548 3 'bn6/kpP5/p7/2K5/8/8/8/8 w - - 0 1'
+check_perft 1266 3 '4k3/8/8/8/8/8/6p1/4K2R b - - 0 1'
 # En passant capturing a checker, and en passant exposing a rook.
 check_perft 217 3 'k7/8/8/3pP3/4K3/8/8/8 w - d6 0 1'
 check_perft 743 3 'k7/8/8/2KpP2r/8/8/8/8 w - d6 0 1'
@@ -29,6 +32,8 @@ reference=$(mktemp)
 trap 'rm -f "$reference"' EXIT
 g++ -std=c++23 -Isrc -pthread tests/tt.cpp -o "$reference"
 "$reference"
+g++ -DOB_TEST -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
+"$reference" test
 g++ -DOB_TEST -DCHECK_MINI -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
 "$reference" test
 nodes=$("$reference" bench | awk 'END{print $1}')

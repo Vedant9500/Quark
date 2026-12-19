@@ -209,7 +209,11 @@ u64 BEST_MOVE,
     TIME_LIMIT,
     DIAG[2][64],
     KEYS[13][65],
+#ifdef OB
     VISITED[STACK_SIZE];
+#else
+    visited[STACK_SIZE * 2];
+#endif
 
 u64 north(u64 bitboard) {
     return bitboard << 8;

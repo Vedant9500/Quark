@@ -244,16 +244,15 @@ i32 main() {
             cout << "readyok\n";
         // Uci position
         else if (token[0] == 'p') {
-            VISITED_COUNT = 0;
             BOARD.startpos();
 
             tokens >> token >> token;
 
             for (; tokens >> token;)
                 BEST_MOVE = move_make(token[0] + token[1] * 8 - 489, token[2] + token[3] * 8 - 489, token[4] % 35 * 5 % 6),
-                VISITED[VISITED_COUNT++] = BOARD.hash,
-                VISITED_COUNT *= BOARD.board[move_to(BEST_MOVE)] > BLACK_KING && BOARD.board[move_from(BEST_MOVE)] > BLACK_PAWN,
+                visited[BOARD.halfmove] = BOARD.hash,
                 BOARD.make(BEST_MOVE);
+            VISITED_COUNT = BOARD.halfmove;
         }
         // Uci go
         else if (token[0] == 'g') {

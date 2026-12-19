@@ -160,6 +160,35 @@ struct Board {
     }
 #endif
 
+#ifdef OB_FULL
+    // Only a legal en passant capture distinguishes two repetition positions.
+    i32 legal_ep(i32 target, i32 side) const {
+        if (target / 8 != (side ? 2 : 5) || board[target] != PIECE_NONE ||
+            board[target ^ 8] != WHITE_PAWN + !side)
+            return SQUARE_NONE;
+
+        const auto& table = ATTACKS[target];
+        u64 candidates = (side ? table.black_pawns : table.white_pawns) & pieces[PAWN] & colors[side];
+        u64 occupied = (colors[WHITE] | colors[BLACK] | (1ull << target)) ^ (1ull << (target ^ 8));
+        for (; candidates; candidates &= candidates - 1) {
+            // Both pawns leave their rank. Test discovered checks and remove
+            // the captured pawn from the attack set even if it gave check.
+            u64 after = occupied ^ (candidates & -candidates);
+            if (!(attackers(pieces[KING] & colors[side], after) & colors[!side] & after))
+                return target;
+        }
+        return SQUARE_NONE;
+    }
+
+    bool insufficient_material() const {
+        if (pieces[PAWN] | pieces[ROOK] | pieces[QUEEN]) return false;
+        if (pieces[KNIGHT]) return has_single_bit(pieces[KNIGHT] | pieces[BISHOP]);
+        // Any number of bishops confined to one square color, including none.
+        constexpr u64 dark = 0xaa55aa55aa55aa55ull;
+        return !(pieces[BISHOP] & dark) || !(pieces[BISHOP] & ~dark);
+    }
+#endif
+
     u64 make(i32 move) {
         // Get move data
         i32 from = move_from(move),
@@ -181,7 +210,9 @@ struct Board {
             edit(to ^ 8, PIECE_NONE);
 
         enpassant = piece < WHITE_KNIGHT && abs(from - to) == 16 ? to ^ 8 : SQUARE_NONE;
-
+#ifdef OB_FULL
+        if (enpassant != SQUARE_NONE) enpassant = legal_ep(enpassant, !stm);
+#endif
         hash ^= KEYS[PIECE_NONE][enpassant];
 
         // Castling
@@ -209,8 +240,6 @@ struct Board {
 
 #ifdef OB
         __builtin_prefetch(tt_cluster(hash));
-#else
-        __builtin_prefetch(&TTABLE[hash >> TT_SHIFT]);
 #endif
 
         // Update side to move
@@ -228,7 +257,9 @@ struct Board {
             i32 to = LSB(targets);
             targets &= targets - 1;
 
-            *list++ = move_make(to - offset, to, (to < 8 || to > 55) * QUEEN);
+            i32 promo = (to < 8 || to > 55) * QUEEN;
+            do *list++ = move_make(to - offset, to, promo);
+            while (--promo > 0);
         }
     }
 
@@ -450,10 +481,6 @@ struct Board {
 
                         eval += (get_data(type + INDEX_MOBILITY) + OFFSET_MOBILITY) * POPCNT(mobility & ~colors[color] & ~pawns_threats);
 
-                        // Pawn threats
-                        if (1ull << square & pawns_threats)
-                            eval -= (get_data(type + INDEX_THREAT) + OFFSET_THREAT) * SCALE;
-
                         // Open file
                         if (!(0x101010101010101u << square % 8 & pieces[PAWN]))
                             eval += (type > QUEEN) * KING_OPEN + (type == ROOK) * ROOK_OPEN;
@@ -469,9 +496,16 @@ struct Board {
                             // King attacker
                             eval += POPCNT(mobility & attack(1ull << king_them, 0, KING)) * (get_data(type + INDEX_KING_ATTACK) + OFFSET_KING_ATTACK);
 
-                        // Pawn push threats
-                        if (1ull << square & pawns_push_threats)
-                            eval -= get_data(type + INDEX_PUSH_THREAT) + OFFSET_PUSH_THREAT;
+                        // Both threat tables contain only knight through queen.
+                        if (type != KING) {
+                            // Pawn threats
+                            if (1ull << square & pawns_threats)
+                                eval -= (get_data(type + INDEX_THREAT) + OFFSET_THREAT) * SCALE;
+
+                            // Pawn push threats
+                            if (1ull << square & pawns_push_threats)
+                                eval -= get_data(type + INDEX_PUSH_THREAT) + OFFSET_PUSH_THREAT;
+                        }
 
                         // Minor behind pawn
                         if (type < ROOK && 256ull << square & pieces[PAWN])
@@ -593,6 +627,11 @@ struct Board {
 
         if (token != "-") {
             enpassant = (token[1] - '1') * 8 + token[0] - 'a' + A1;
+#endif
+#ifdef OB_FULL
+            enpassant = legal_ep(enpassant, stm);
+#endif
+#ifdef OB_MINI
             hash ^= KEYS[PIECE_NONE][enpassant];
         }
 

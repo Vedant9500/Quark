@@ -344,7 +344,7 @@ inline std::string get_name(size_t index)
     // Identifier order affects LZMA contexts. This permutation was selected
     // by comparing compressed mini builds after swapping pairs of letters.
     static constexpr std::string_view alphabet =
-        "etriqnsxlfNpJydukhvgOPFaLowUjRXCSmQbTHZKDYzcAVEBGMIW_0123456789";
+        "etrcouanpiqW_YfyZbRlzxVHmsSdkUDCBwKMXFEjJgTIOvNLQPAhG0123456789";
     constexpr auto letters = alphabet.size() - 10;
 
     // Init all 1 letter, 2 letters names
