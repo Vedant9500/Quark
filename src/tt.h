@@ -1,7 +1,27 @@
 static_assert(sizeof(TTEntry) == 8 && atomic_ref<TTEntry>::is_always_lock_free);
 static_assert(sizeof(TTEntry) % atomic_ref<TTEntry>::required_alignment == 0);
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+// Allocate the TT on huge pages where the kernel allows it. On systems
+// with THP in madvise mode a plain calloc faults in 4K pages and the
+// random TT accesses constantly miss the TLB; with THP=always this is
+// a no-op. Memory stays free()-compatible (aligned_alloc).
+TTEntry* alloc_tt(u64 count) {
+#if defined(__linux__)
+    constexpr u64 huge = 2ull << 20;
+    u64 bytes = count * sizeof(TTEntry);
+    if (void* table = aligned_alloc(huge, (bytes + huge - 1) & ~(huge - 1))) {
+        madvise(table, bytes, MADV_HUGEPAGE);
+        return static_cast<TTEntry*>(table);
+    }
+#endif
+    return static_cast<TTEntry*>(calloc(count, sizeof(TTEntry)));
+}
+
 u64 tt_entries = 1ull << 20;
-TTEntry* TTABLE = static_cast<TTEntry*>(calloc(tt_entries, sizeof(TTEntry)));
+TTEntry* TTABLE = alloc_tt(tt_entries);
 
 // Each pair fits in one cache line. Use the high product so arbitrary
 // Hash sizes use every pair and the low key bits remain independent.

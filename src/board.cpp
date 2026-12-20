@@ -96,18 +96,32 @@ struct Board {
         // set and use the same occupancy to reveal sliding attacks.
         u64 occupied = (colors[WHITE] | colors[BLACK]) ^ (1ull << from);
         for (;;) {
-            u64 all = attackers(1ull << to, occupied) & occupied;
-            u64 threats = all & colors[side];
-            if (!threats) break;
-
-            i32 type = PAWN;
-            while (type < KING && !(pieces[type] & threats)) type++;
+            // Find the least valuable attacker of the side to move,
+            // computing attack sets lazily in value order. Most exchanges
+            // are decided by a pawn or knight, skipping the slider tables.
+            const auto& table = ATTACKS[to];
+            u64 side_occ = colors[side] & occupied;
+            i32 type;
+            u64 attackers_of_type =
+                (side ? table.black_pawns : table.white_pawns) & pieces[PAWN] & side_occ;
+            if (attackers_of_type) type = PAWN;
+            else if (attackers_of_type = table.knight & pieces[KNIGHT] & side_occ) type = KNIGHT;
+            else {
+                u64 bishop_att = attack(1ull << to, occupied, BISHOP);
+                if (attackers_of_type = bishop_att & pieces[BISHOP] & side_occ) type = BISHOP;
+                else {
+                    u64 rook_att = attack(1ull << to, occupied, ROOK);
+                    if (attackers_of_type = rook_att & pieces[ROOK] & side_occ) type = ROOK;
+                    else if (attackers_of_type = (bishop_att | rook_att) & pieces[QUEEN] & side_occ) type = QUEEN;
+                    else if (attackers_of_type = table.king & pieces[KING] & side_occ) type = KING;
+                    else break;
+                }
+            }
             side ^= 1;
             if ((threshold = VALUE[type] - threshold) < 0) {
-                side ^= type == KING && (all & colors[side]);
+                side ^= type == KING && (attackers(1ull << to, occupied) & occupied & colors[side]);
                 break;
             }
-            u64 attackers_of_type = pieces[type] & threats;
             occupied ^= attackers_of_type & -attackers_of_type;
         }
 #else
@@ -248,8 +262,24 @@ struct Board {
         // In check
         checkers = attackers(pieces[KING] & colors[stm]) & colors[!stm];
 
-        // Check if not legal
+        // Check if not legal. Test attack types in value order and stop
+        // at the first hit; legal moves still compute every type.
+#ifdef OB
+        {
+            u64 king = pieces[KING] & colors[!stm];
+            auto& table = ATTACKS[LSB(king)];
+            u64 enemy = colors[stm];
+            if ((stm ? table.black_pawns : table.white_pawns) & pieces[PAWN] & enemy) return TRUE;
+            if (table.knight & pieces[KNIGHT] & enemy) return TRUE;
+            if (table.king & pieces[KING] & enemy) return TRUE;
+            u64 occ = colors[WHITE] | colors[BLACK];
+            if (attack(king, occ, BISHOP) & (pieces[BISHOP] | pieces[QUEEN]) & enemy) return TRUE;
+            if (attack(king, occ, ROOK) & (pieces[ROOK] | pieces[QUEEN]) & enemy) return TRUE;
+            return FALSE;
+        }
+#else
         return attackers(pieces[KING] & colors[!stm]) & colors[stm];
+#endif
     }
 
     null add_pawn_moves(i32*& list, u64 targets, i32 offset) {

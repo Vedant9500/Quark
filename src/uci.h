@@ -25,7 +25,7 @@ void set_position(istream& tokens) {
 
 void resize_hash(long long mb) {
     u64 count = clamp(mb, 1LL, 67108864LL) * 1024 * 1024 / sizeof(TTEntry);
-    if (auto* table = static_cast<TTEntry*>(calloc(count, sizeof(TTEntry)))) {
+    if (auto* table = alloc_tt(count)) {
         free(TTABLE);
         TTABLE = table;
         tt_entries = count;
