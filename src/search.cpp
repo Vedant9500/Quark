@@ -262,7 +262,11 @@ struct Thread {
 
             // Quiet scores only decrease. After either test fails, only losing
             // captures can still matter.
+#ifdef OB_FULL
+            if (ply && !is_pv && best > -WIN && is_quiet &&
+#else
             if (ply && best > -WIN && is_quiet &&
+#endif
                 (quiet_count > ((1 + depth * depth) >> !is_improving) ||
                  (depth < 10 && !board.checkers && stack_eval[ply] + 76 * depth + move_scores[i] / 27 + 89 < alpha))) {
 #ifdef OB_FULL
@@ -272,7 +276,11 @@ struct Thread {
             }
 
             // SEE pruning in pvsearch
+#ifdef OB_FULL
+            if (ply && !is_pv && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
+#else
             if (ply && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
+#endif
                 continue;
 
             // Make
@@ -285,7 +293,11 @@ struct Thread {
                 continue;
 
             // Singular extension
+#ifdef OB_FULL
+            if (ply && depth > 5 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#else
             if (ply && depth > 3 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#endif
 #ifdef OB_FULL
                 // Require a larger gap to extend deeper lines.
                 i32 singular_beta = tt.score - depth;
@@ -309,6 +321,8 @@ struct Thread {
 #ifdef OB_FULL
                 else if (singular_beta >= beta)
                     return singular_beta;
+                else if (tt.score >= beta)
+                    depth_next -= 2;
 #else
                 else if (score >= beta)
                     return score;
