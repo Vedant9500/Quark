@@ -32,14 +32,59 @@ void resize_hash(long long mb) {
     }
 }
 
+// Sum completed depths for each move and report the deepest search behind
+// the winning move. Prefer the shortest win or the longest defense in mate.
+SearchResult select_result(span<const Thread> engines) {
+    SearchResult best = engines.front().completed;
+    int votes = 0;
+    for (const Thread& engine : engines) {
+        auto result = engine.completed;
+        if (!result.depth) continue;
+        if (abs(result.score) >= WIN) {
+            if (abs(best.score) < WIN || result.score > best.score)
+                best = result;
+            continue;
+        }
+        if (abs(best.score) >= WIN) continue;
+        int support = 0;
+        for (const Thread& voter : engines)
+            if (voter.completed.move == result.move)
+                support += voter.completed.depth;
+        if (support > votes || (support == votes && result.depth > best.depth)) {
+            votes = support;
+            best = result;
+        }
+    }
+    return best;
+}
+
+void run_search(span<Thread> engines) {
+    vector<jthread> helpers;
+    HELPER_NODES = 0;
+    for (int id = 1; id < int(engines.size()); ++id)
+        helpers.emplace_back([engines, id] { engines[id].start(id, LIMITS.depth + 1); });
+    engines.front().start(0, LIMITS.depth + 1);
+    CLOCK_START.wait(0);
+    STOP = true;
+    helpers.clear(); // Join before reading the helpers' completed iterations.
+
+    SearchResult result = engines.front().completed;
+    if (engines.size() > 1) {
+        // Fixed-depth analysis must return the requested main iteration.
+        if (LIMITS.depth == MAX_PLY - 1) result = select_result(engines);
+        if (result.depth) result.report(engines.front().nodes + HELPER_NODES.load());
+    }
+    osyncstream(cout) << "bestmove " << move_str(result.depth ? result.move : BEST_MOVE) << endl;
+}
+
 int uci() {
     // Keep move ordering and correction history between moves in a game.
     vector<Thread> engines;
-    vector<jthread> workers;
+    jthread worker;
     auto stop = [&] {
         STOP = true;
         start_clock(); // Release a worker waiting for stop or ponderhit.
-        workers.clear();
+        if (worker.joinable()) worker.join();
     };
 
     BOARD.startpos();
@@ -89,13 +134,12 @@ int uci() {
             STOP = false;
             BEST_MOVE = BOARD.first_legal();
             engines.resize(THREADS);
-            for (int id = 0; id < THREADS; id++)
-                workers.emplace_back([&engines, id] { engines[id].start(id, LIMITS.depth + 1); });
+            worker = jthread(run_search, span(engines));
         }
     }
     if (!CLOCK_START || (LIMITS.hard == UINT64_MAX && !LIMITS.nodes && LIMITS.depth == MAX_PLY - 1))
         stop();
-    workers.clear();
+    if (worker.joinable()) worker.join();
     free(TTABLE);
     return 0;
 }

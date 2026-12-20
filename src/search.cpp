@@ -5,6 +5,32 @@ null update_history(i16& entry, i32 bonus) {
     entry += bonus - entry * abs(bonus) / HIST_MAX;
 }
 
+#ifdef OB
+// Only publish finished iterations. A stopped aspiration search can leave
+// a different move in root_move without a usable score.
+struct SearchResult {
+    i32 move, score, depth;
+
+    void report(u64 total) const {
+        osyncstream info(cout);
+        info << "info depth " << depth << " score ";
+        if (score >= WIN) info << "mate " << (INF - score + 1) / 2;
+        else if (score <= -WIN) info << "mate " << (-INF - score) / 2;
+        else info << "cp " << score;
+        u64 elapsed = max(now() - TIME_START, u64(1));
+        info << " nodes " << total << " nps " << total * 1000 / elapsed
+             << " pv " << move_str(move) << endl;
+    }
+};
+
+// Helpers contribute in batches to keep shared writes off the hot path.
+alignas(64) atomic<u64> HELPER_NODES;
+#endif
+
+#ifdef OB_FULL
+#include "movepicker.h"
+#endif
+
 // Search thread
 struct Thread {
     HTable nhist[6],
@@ -15,6 +41,8 @@ struct Thread {
 #ifdef OB
     u64 visited[STACK_SIZE * 2];
     i16 id;
+    i32 root_move;
+    SearchResult completed;
 #endif
     i16 qhist[2][4096],
         corrhist[2][CORRHIST_SIZE],
@@ -30,8 +58,14 @@ struct Thread {
             quiet_count = 0,
             legals = 0,
             bound = BOUND_UPPER,
+#ifdef OB_FULL
+            // Allow for a hash move that is also in the generated batch.
+            move_scores[MovePicker::capacity],
+            move_list[MovePicker::capacity];
+#else
             move_scores[MAX_MOVE],
             move_list[MAX_MOVE];
+#endif
 
         // Clamp depth for qsearch
         depth = max(depth, 0);
@@ -42,8 +76,10 @@ struct Thread {
             STOP = true;
             return DRAW;
         }
-        if (!id && !(++nodes & 4095) && time_up(LIMITS.hard))
-            STOP = true;
+        if (!(++nodes & 4095)) {
+            if (id) HELPER_NODES.fetch_add(4096, memory_order_relaxed);
+            else if (time_up(LIMITS.hard)) STOP = true;
+        }
 #else
         if (!(++nodes & 4095) && now() > TIME_LIMIT)
             STOP++;
@@ -161,24 +197,12 @@ struct Thread {
             }
         }
 
-        // Generate moves
-        i32 move_count = board.movegen(move_list, depth || board.checkers);
-
-        i32 first = 0;
 #ifdef OB_FULL
-        // Validate the hash move against the generated list. Delay history
-        // lookups and exchange tests until it fails to cut off.
-        int losing_captures = 0;
-        if (tt.move) {
-            auto end = move_list + move_count;
-            auto it = find(move_list, end, tt.move);
-            if (it != end) {
-                swap(*it, move_list[0]);
-                move_scores[0] = 100000000;
-                first = 1;
-            }
-        }
-#endif
+        MovePicker picker(tt.move, depth || board.checkers, move_list, move_scores);
+        for (i32 i = 0; i < MAX_MOVE && picker.next(board, *this, ply, i); ++i) {
+#else
+        i32 move_count = board.movegen(move_list, depth || board.checkers);
+        i32 first = 0;
         for (i32 i = 0; i < move_count; i++) {
             if (i == first) {
                 for (i32 k = first; k < move_count; k++) {
@@ -204,9 +228,6 @@ struct Thread {
                             nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] +
                             // SEE
                             board.see(move, 0) * 2e7 - 1e7;
-#ifdef OB_FULL
-                    losing_captures += move_scores[k] < -1000000;
-#endif
                 }
             }
 
@@ -218,6 +239,7 @@ struct Thread {
                 swap(move_list[i], move_list[next]);
                 swap(move_scores[i], move_scores[next]);
             }
+#endif
 #ifdef OB
             board.prefetch_child(move_list[i]);
 #endif
@@ -239,21 +261,12 @@ struct Thread {
                 break;
 
             // Quiet scores only decrease. After either test fails, only losing
-            // captures can still matter. Preserve selection order for tied captures.
+            // captures can still matter.
             if (ply && best > -WIN && is_quiet &&
                 (quiet_count > ((1 + depth * depth) >> !is_improving) ||
                  (depth < 10 && !board.checkers && stack_eval[ply] + 76 * depth + move_scores[i] / 27 + 89 < alpha))) {
 #ifdef OB_FULL
-                if (!losing_captures) break;
-                if (losing_captures == 1) {
-                    for (i32 j = i + 1; j < move_count; ++j) {
-                        if (move_scores[j] >= -1000000) continue;
-                        move_list[i + 1] = move_list[j];
-                        move_scores[i + 1] = move_scores[j];
-                        move_count = i + 2;
-                        break;
-                    }
-                }
+                picker.skip_quiets();
 #endif
                 continue;
             }
@@ -273,7 +286,12 @@ struct Thread {
 
             // Singular extension
             if (ply && depth > 3 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#ifdef OB_FULL
+                // Require a larger gap to extend deeper lines.
+                i32 singular_beta = tt.score - depth;
+#else
                 i32 singular_beta = tt.score - depth / 2;
+#endif
                 
                 score = search(board, singular_beta - 1, singular_beta, ply, depth_next / 2, FALSE, move);
 
@@ -286,9 +304,15 @@ struct Thread {
                         (!is_pv && score < singular_beta - 9) +
                         // Triple extension
                         (!is_pv && score < singular_beta - 33 && is_quiet);
-                // Multicut
+                // The exclusion search only tested this threshold. Use
+                // that lower bound for a multicut, even if it overshot.
+#ifdef OB_FULL
+                else if (singular_beta >= beta)
+                    return singular_beta;
+#else
                 else if (score >= beta)
                     return score;
+#endif
             }
 
             // Update stack
@@ -358,8 +382,12 @@ struct Thread {
                 bound = BOUND_EXACT;
 
                 // Update pv
+#ifdef OB
+                if (!ply) root_move = move;
+#else
                 if (root)
                     BEST_MOVE = move;
+#endif
             }
 
             // Cutoff
@@ -448,6 +476,8 @@ struct Thread {
 #endif
 #ifdef OB
         id = ID;
+        completed = {};
+        root_move = BEST_MOVE;
         int stable = 0, previous_move = MOVE_NONE, previous_score = 0;
         nodes = 0;
         if (!id)
@@ -505,23 +535,17 @@ struct Thread {
 #endif
             // Print info
 #ifdef OB
+            completed = {root_move, score, depth};
             if (!id && !BENCH) {
-                osyncstream info(cout);
-                info << "info depth " << depth << " score ";
-                if (score >= WIN) info << "mate " << (INF - score + 1) / 2;
-                else if (score <= -WIN) info << "mate " << (-INF - score) / 2;
-                else info << "cp " << score;
-                u64 elapsed = max(now() - TIME_START, u64(1));
-                info << " nodes " << nodes << " nps " << nodes * 1000 / elapsed
-                     << " pv " << move_str(BEST_MOVE) << endl;
+                completed.report(nodes + HELPER_NODES.load(memory_order_relaxed));
 
                 // Extend after a score loss, spend less on a stable move.
-                stable = BEST_MOVE == previous_move ? stable + 1 : 0;
-                double scale = 2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes;
+                stable = root_move == previous_move ? stable + 1 : 0;
+                double scale = 2 - 1.5 * nodes_table[root_move & 4095] / nodes;
                 if (stable >= 3) scale *= 0.8;
                 if (depth > 1 && score < previous_score - 30) scale *= 1.5;
                 previous_score = score;
-                previous_move = BEST_MOVE;
+                previous_move = root_move;
                 if (time_up(LIMITS.hard) ||
                     (LIMITS.soft != UINT64_MAX && time_up(LIMITS.soft * scale)))
                     STOP = true;
@@ -540,15 +564,10 @@ struct Thread {
                 break;
         }
 
-        // Return best move
 #ifdef OB
-        if (!id && !BENCH) {
-            CLOCK_START.wait(0);
-            STOP = true;
-            // A partial iteration may have replaced BEST_MOVE before stopping.
-            osyncstream(cout) << "bestmove " << move_str(previous_move ? previous_move : BEST_MOVE) << endl;
-        }
+        if (id) HELPER_NODES.fetch_add(nodes & 4095, memory_order_relaxed);
 #else
+        // Return best move
 #ifdef OB_MINI
         if (!BENCH)
 #endif

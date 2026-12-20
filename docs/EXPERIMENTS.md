@@ -1,7 +1,188 @@
 # Quark experiment log
 
-These experiments measure single-thread search speed and playing strength while keeping
-the mini executable within 4,096 bytes. Results are from December 19, 2026.
+These experiments measure search speed and playing strength while keeping
+the mini executable within 4,096 bytes. Phases 1–7 ran on December 19, 2026.
+
+## Phase 9 · Evaluation, move ordering and extensions, December 20, 2026
+
+The baseline is the phase 8 build with worker voting. The full engine now
+tries a validated hash move before generating a list. It scores captures
+and promotions first, tests each exchange when it reaches the front, and
+defers losing captures until after quiet moves. Quiescence outside check
+skips quiets and losing captures. The full generator still handles perft.
+This follows the ordering used by [Reckless](https://github.com/codedeliveryservice/Reckless/blob/main/src/movepick.rs).
+
+The evaluator counts the union of each side's attacks, including defended
+pieces. A square contributes once even when several pieces attack it.
+The packed weights are +7 in the middlegame and −2 in the endgame. I chose
+small weights after comparing features against Stockfish 19 static scores
+on Quark self-play positions. On 12,871 separate positions from Lily's
+blunder suite with absolute Stockfish scores below 450 cp, mean absolute
+disagreement fell from 147.49 to 146.67 cp after calibrating score scale
+and side-to-move offset on the self-play sample. This measures agreement
+with another evaluator. Playing strength needs a match.
+
+The singular search now challenges the table move at its score minus
+one unit per ply, up from half a unit. Following the stricter multicut
+test in [PlentyChess](https://github.com/Yoshie2000/PlentyChess/blob/main/src/search.cpp),
+an alternative must fail high at a threshold at least as high as beta.
+The cutoff returns that threshold. The alternatives remain at half depth.
+
+### Work per benchmark
+
+| Counter | Phase 8 | Phase 9 |
+|---|---:|---:|
+| Nodes | 6,342,186 | 6,197,857 |
+| Nodes eligible for quiet moves | 1,400,464 | 1,359,876 |
+| Quiet lists generated | 1,400,464 | 743,594 |
+| Quiet moves scored | 34,499,819 | 19,972,885 |
+| Exchange tests for ordering | 6,221,879 | 4,231,500 |
+| Multicuts / singular tests at depth 4–5 | 22,502 / 52,458 | 17,080 / 55,628 |
+| At depth 6–8 | 12,638 / 29,804 | 9,625 / 32,147 |
+| At depth 9 and above | 2,448 / 7,509 | 1,502 / 7,279 |
+| Longest line in plies | 41 | 50 |
+
+Staging skipped quiet generation at 45.3% of eligible nodes. Across the
+whole benchmark, Quark scored 42.1% fewer quiet moves and ran 32.0% fewer
+ordering exchange tests. Eight alternating runs per build on CPU 6 gave
+4,482,112 and 4,633,912 median NPS (+3.4%). The search trees differ.
+
+### Timed depth comparison
+
+Each engine searched the same 100 openings with 100 ms per move, a fresh
+16 MiB hash and one logical CPU per physical core. I reversed the order on
+alternate positions. The table uses the last UCI depth report without an
+upper or lower bound. Engines differ in how they count nodes, reduce late
+moves and extend promising lines, so depth alone cannot rank them.
+
+| Build | 1 thread depth | 1 thread NPS | 8 threads depth | 8 threads NPS |
+|---|---:|---:|---:|---:|
+| Phase 8 | 14.18 | 3,973,068 | 15.34 | 28,802,788 |
+| Phase 9 | 13.76 | 4,230,738 | 15.24 | 30,835,380 |
+| Stockfish 19 | 14.94 | 1,031,563 | 16.09 | 7,228,560 |
+
+To compare the current build with the local Stockfish checkout, run
+
+```sh
+taskset -c 0,2,4,6,8,10,12,14 python3 scripts/threads.py ./quark ~/fastchess-src/app/tests/data/openings.epd --compare ~/sf-src/src/stockfish --threads 1 8 --ms 100
+```
+
+### Single-thread matches
+
+Each trial faced phase 8 at 1+0.01 with 16 MiB per engine. Fastchess
+played the 100 phase 3 openings in both colors. Trials ran in pairs with
+four concurrent games each on separate sets of physical cores. Some
+builds and verification runs overlapped the matches. The estimates are
+uncorrected for selecting among several trials on the same openings.
+
+| Trial | Wins | Draws | Losses | Score | Fastchess Elo |
+|---|---:|---:|---:|---:|---:|
+| Separate pawn and non-pawn correction tables | 51 | 96 | 53 | 49.50% | −3.47 ± 34.15 |
+| Bonus for attacking more valuable pieces | 53 | 86 | 61 | 48.00% | −13.90 ± 34.10 |
+| Controlled squares | 68 | 75 | 57 | 52.75% | +19.13 ± 36.24 |
+| Wider singular margin | 62 | 82 | 56 | 51.50% | +10.43 ± 33.08 |
+| Smaller margin for exact table scores | 59 | 77 | 64 | 48.75% | −8.69 ± 35.32 |
+| Staged move generation | 50 | 93 | 57 | 48.25% | −12.17 ± 29.50 |
+| Staging, controlled squares and wider margin | 58 | 78 | 64 | 48.50% | −10.43 ± 33.08 |
+| Same three changes with stricter multicut | 65 | 92 | 43 | 55.50% | +38.37 ± 32.27 |
+
+At 5+0.05, the combined build with stricter multicut scored 6 wins,
+15 draws and 3 losses (56.25%, +43.66 ± 73.17 Elo). Six games ran at
+once. The 12 positions in `tests/openings.fen` have no overlap with the
+100 used above. This sample is too small to confirm an Elo gain.
+
+### Tactical tradeoff
+
+On Lily's 300 Win At Chess positions, the combined build solved 204
+at 25 ms per position, down from 212 for phase 8. I also tested limits
+on extensions using the same suite, one thread and a cold hash per
+position. All variants below the combined build change just one rule.
+
+| Build | Bench nodes | Solved at 20k nodes | Solved at 100k nodes |
+|---|---:|---:|---:|
+| Phase 8 | 6,342,186 | 146 | 205 |
+| Combined with stricter multicut | 6,197,857 | 142 | 198 |
+| Cap double and triple extensions at root depth + 2 | 4,939,685 | 140 | 203 |
+| Cap double and triple extensions at root depth + 4 | 5,843,392 | 142 | 209 |
+| Remove triple extensions | 6,827,847 | 146 | 206 |
+| Start singular search at depth 6 | 5,628,528 | 149 | 211 |
+
+Delaying the singular search to depth 6 solved the most tactics, but
+scored 58 wins, 68 draws and 74 losses against phase 8 at 1+0.01
+(46%, −27.85 ± 33.94 Elo, eight concurrent games). I kept the depth 4
+threshold for match play. The tactical regression remains open.
+
+`make check` passed. The 4,088-byte mini was byte-identical to phase 8.
+The sanitized move picker test compared 6,897,768 moves over 72,277
+positions. I replayed all 1,824 games with python-chess to check legality,
+results and color pairing. A separate 180-search test varied the worker
+count, node limit, stop and ponder commands.
+
+## Phase 8 · Parallel search, December 20, 2026
+
+At `5bb725c`, workers already shared a transposition table. Only the main
+worker contributed to UCI node counts and chose the final move. Helpers
+could influence that choice through table entries, even when the reported
+NPS looked flat.
+
+I used Stockfish's worker selection in `src/thread.cpp` at `edb0d9d` as
+a reference. Quark sums the completed depths supporting each move and
+reports the deepest result for the winning move. A mate takes precedence.
+An interrupted iteration has no vote. Fixed-depth searches still use the
+main worker. Helpers publish node counts in batches of 4,096 and add the
+remainder before the final report. The main worker still uses its own
+node distribution to allocate time.
+
+### Thread scaling
+
+Each run started a fresh engine with 16 MiB of hash. The script reversed
+the order of thread counts on alternate positions. These are means over
+the 100 phase 3 openings with 100 ms per move, using one logical CPU per
+physical core and no concurrent match.
+
+| Threads | Reported NPS | Completed depth |
+|---:|---:|---:|
+| 1 | 4,099,942 | 14.28 |
+| 2 | 8,185,671 | 14.67 |
+| 4 | 16,254,234 | 14.94 |
+| 8 | 31,103,337 | 15.48 |
+
+NPS includes work repeated across threads. The last single-thread report
+is from the last completed iteration. The parallel report also counts
+nodes from the interrupted iteration, using the score from a completed one.
+To repeat with the same CPU layout and Fastchess opening file, run
+
+```sh
+taskset -c 0,2,4,6,8,10,12,14 python3 scripts/threads.py ./quark ~/fastchess-src/app/tests/data/openings.epd --ms 100
+```
+
+The native single-thread bench matched `5bb725c` at 6,342,186 nodes.
+Six alternating runs per build on CPU 6 gave median NPS of 4,240,346
+before and 4,526,956 after, with substantial variation between runs.
+At one thread, both builds also agreed on every score, move and node
+count through depth 12 on all 100 openings (12,371,747 nodes each).
+`make check` passed and the 4,088-byte mini was byte-for-byte unchanged.
+
+### Matches
+
+Fastchess alpha 1.8.3, 16 MiB per engine, two games at a time on the eight
+physical cores of the Ryzen 7 7840HS. The first two tests used the 100 phase 3
+openings in both colors at 0.35+0.004. The short clock makes these
+screening results sensitive to thread startup and scheduling.
+
+| Four-thread candidate vs | Clock | Wins | Draws | Losses | Score | Fastchess Elo |
+|---|---|---:|---:|---:|---:|---:|
+| Four threads at `5bb725c` | 0.35+0.004 | 60 | 85 | 55 | 51.25% | +8.69 ± 31.45 |
+| One thread, same binary | 0.35+0.004 | 143 | 48 | 9 | 83.50% | +281.68 ± 46.22 |
+| One thread, same binary | 5+0.05 | 13 | 11 | 0 | 77.08% | +210.72 ± 93.08 |
+
+The equal-thread result leaves the effect of worker voting unresolved.
+The other two matches measure the benefit of extra CPU resources. The
+longer match used the 12 fresh positions in [openings.fen](../tests/openings.fen)
+in both colors. Four threads averaged depth 17.42 on the first move versus
+16.67 for one thread. With only 12 pairs, the size of that strength gain
+is uncertain. Replaying all 424 games with python-chess confirmed the
+opening pairs, legal moves and final results.
 
 ## Phase 7 · Overlap evaluation with the transposition table read
 

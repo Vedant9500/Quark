@@ -279,6 +279,36 @@ struct Board {
         }
     }
 
+#ifdef OB_FULL
+    // TT keys are partial. Check the piece, geometry and special move flags
+    // before trying a hash move. make() still tests pins and king safety.
+    bool pseudo_legal(i32 move) const {
+        int from = move_from(move), to = move_to(move), promo = move_promo(move);
+        u64 src = 1ull << from, dst = 1ull << to;
+        if (!(src & colors[stm]) || (dst & colors[stm])) return false;
+        int type = board[from] / 2;
+        u64 occupied = colors[WHITE] | colors[BLACK];
+        if (type == PAWN) {
+            if (promo < 0 || promo > QUEEN || bool(promo) != (to / 8 == (stm ? 0 : 7)))
+                return false;
+            if ((dst & colors[!stm]) || to == enpassant)
+                return dst & (stm ? sw(src) | se(src) : nw(src) | ne(src));
+            int step = stm ? -8 : 8;
+            return to == from + step || (to == from + 2 * step && from / 8 == (stm ? 6 : 1)
+                                         && board[from + step] == PIECE_NONE);
+        }
+        if (promo) return false;
+        if (type == KING && from == E1 + 56 * stm && abs(to - from) == 2) {
+            bool short_side = to > from;
+            return !checkers && (~castled >> (2 * stm) & (short_side ? 1 : 2))
+                && !(occupied & ((short_side ? 96ull : 14ull) << (56 * stm)))
+                && board[(short_side ? H1 : A1) + 56 * stm] == WHITE_ROOK + stm;
+        }
+        return dst & attack(src, occupied, type);
+    }
+
+    static constexpr int QUIETS = 2;
+#endif
     i32 movegen(i32* list, i32 is_all) {
         i32* list_start = list;
 
@@ -288,6 +318,13 @@ struct Board {
             pawns_push = (stm ? south(pawns) : north(pawns)) & ~occupied & (is_all ? -1 : 0xff000000000000ff),
             pawns_targets = colors[!stm] | (enpassant < SQUARE_NONE ? 1ull << enpassant : 0);
 
+#ifdef OB_FULL
+        if (is_all == QUIETS) {
+            targets = ~occupied;
+            pawns_push &= ~0xff000000000000ffull;
+            pawns_targets = 0;
+        }
+#endif
 #ifdef OB
         u64 king_targets = targets;
         u64 allowed = ~0ull;
@@ -413,6 +450,9 @@ struct Board {
             i32 king_us = LSB(pieces[KING] & colors[color]),
                 king_them = LSB(pieces[KING] & colors[!color]);
 
+#ifdef OB_FULL
+            u64 controlled = pawns_attacks;
+#endif
 #ifdef OB
             eval += (POPCNT(pieces[BISHOP] & colors[color]) > 1) * BISHOP_PAIR;
             u64 passed = (color ? BSWAP(pawns.passers) : pawns.passers) & pawns_us;
@@ -481,6 +521,9 @@ struct Board {
 
                         eval += (get_data(type + INDEX_MOBILITY) + OFFSET_MOBILITY) * POPCNT(mobility & ~colors[color] & ~pawns_threats);
 
+#ifdef OB_FULL
+                        controlled |= mobility;
+#endif
                         // Open file
                         if (!(0x101010101010101u << square % 8 & pieces[PAWN]))
                             eval += (type > QUEEN) * KING_OPEN + (type == ROOK) * ROOK_OPEN;
@@ -522,6 +565,10 @@ struct Board {
                 colors[type % 2] = BSWAP(colors[type % 2]);
 #endif
 
+#ifdef OB_FULL
+            // Count each controlled square once, including defended pieces.
+            eval += POPCNT(controlled) * S(7, -2);
+#endif
             eval = -eval;
         }
 

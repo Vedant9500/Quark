@@ -65,6 +65,19 @@ def check(engine):
     send("position startpos")
     send("setoption name Hash value 3")
     send("setoption name Threads value 2")
+    for count in (50000, 12000):
+        send(f"go nodes {count}")
+        reply = until("bestmove")
+        reports = [line.split() for line in reply if line.startswith("info depth ")]
+        nodes = [int(row[row.index("nodes") + 1]) for row in reports]
+        assert nodes == sorted(nodes) and nodes[-1] == count, reply
+        assert reply[-1].split()[1] == reports[-1][-1], reply
+
+    send("go depth 6")
+    reply = until("bestmove")
+    assert reply[-2].startswith("info depth 6 "), reply
+    assert reply[-1].split()[1] == reply[-2].split()[-1], reply
+
     for limit in ("infinite", "wtime 60000 btime 60000"):
         send("go " + limit)
         until("info depth 2 ")

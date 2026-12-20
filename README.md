@@ -34,6 +34,25 @@ The full engine accepts `movestogo` with the clocks. For analysis, try
 `go infinite`. Send `stop` to interrupt a search. A `go ponder` search starts
 its clock on `ponderhit`. Hash sizes are in MiB. Threads range from 1 to 128.
 
+The full engine defaults to one thread. To try four workers with a shared
+16 MiB table, send these commands after `uci` and before `isready`.
+
+```text
+setoption name Threads value 4
+setoption name Hash value 16
+```
+
+The workers share search results through the transposition table. For timed
+searches they also vote on the final move using completed iterations.
+`go depth` keeps the main worker's result. UCI node counts and NPS include
+the helpers, so they can include repeated work. `./quark bench` remains
+single-threaded. To compare completed depth and throughput across 12
+openings at 100 ms per move, run
+
+```sh
+python3 scripts/threads.py ./quark tests/openings.fen --threads 1 2 4 8
+```
+
 Wait for `bestmove` before sending the next position. Send `ucinewgame` between
 games to clear the transposition table and move histories. Quark implements
 a subset of UCI. Both builds generate all four promotions and count three

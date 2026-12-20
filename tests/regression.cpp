@@ -43,6 +43,55 @@ int regression_tests() {
         cerr << "Unexpected king threat evaluation\n";
         return 1;
     }
+
+    // Compare every stage with the full generator. Try each move as the
+    // hash move, including underpromotions, castling and check evasions.
+    auto worker = make_unique<Thread>();
+    fill_n(worker->stack_conthist, 4, &worker->conthist[0][0]);
+    for (auto fen : {"r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+                     "bn6/kpP5/p7/2K5/8/8/8/8 w - - 0 1",
+                     "4k3/8/8/8/8/8/6p1/4K2R b - - 0 1",
+                     "k7/8/8/3pP3/4K3/8/8/8 w - d6 0 1",
+                     "8/3p4/8/k6R/8/8/8/K7 b - - 0 1",
+                     "k3r3/8/8/8/8/8/4p3/3QK3 w - - 0 1"}) {
+        Board board = position(fen);
+        int all[MAX_MOVE], list[MovePicker::capacity], scores[MovePicker::capacity];
+        int count = board.movegen(all, TRUE);
+        sort(all, all + count);
+        for (int k = -1; k < count; ++k) {
+            int hash = k < 0 ? MOVE_NONE : all[k];
+            MovePicker picker(hash, true, list, scores);
+            int n = 0, stage = 0;
+            while (n < MAX_MOVE && picker.next(board, *worker, 0, n)) {
+                int m = list[n++];
+                int next = m == hash ? 0 : board.quiet(m) ? 2 : board.see(m, 0) ? 1 : 3;
+                if (next < stage || (n == 1 && hash && m != hash)) return 1;
+                stage = next;
+            }
+            sort(list, list + n);
+            if (n != count || !equal(all, all + count, list)) {
+                cerr << "Move picker disagrees with movegen for " << fen << '\n';
+                return 1;
+            }
+        }
+    }
+    Board start;
+    start.startpos();
+    if (start.pseudo_legal(move_make(E1, G1)) || start.pseudo_legal(move_make(A1, A4)) ||
+        start.pseudo_legal(move_make(E2, E4, QUEEN)) || start.pseudo_legal(move_make(E7, E5)) ||
+        !start.pseudo_legal(move_make(E2, E4))) return 1;
+
+    // Rxe5 loses to dxe5. A quiet cutoff must still leave it available
+    // in the main search, while quiescence can omit it altogether.
+    Board defended = position("4k3/8/3p4/4p3/8/8/8/K3R3 w - - 0 1");
+    int moves[MovePicker::capacity], scores[MovePicker::capacity];
+    MovePicker picker(MOVE_NONE, true, moves, scores);
+    if (!picker.next(defended, *worker, 0, 0) || !defended.quiet(moves[0])) return 1;
+    picker.skip_quiets();
+    if (!picker.next(defended, *worker, 0, 1) || moves[1] != move_make(E1, E5) ||
+        picker.next(defended, *worker, 0, 2)) return 1;
+    MovePicker captures(moves[0], false, moves, scores);
+    if (captures.next(defended, *worker, 0, 0)) return 1;
 #endif
     // The same pawn reaches d6 via en passant or a normal capture.
     istringstream fen("4k3/3p4/8/4P3/8/8/8/4K3 b - - 0 1");
@@ -93,6 +142,25 @@ int regression_tests() {
     resize_hash(3);
     if (tt_entries != 3 * 1024 * 1024 / sizeof(TTEntry)) return 1;
 
+    // Only completed iterations vote. Keep the score and depth from the
+    // deepest worker supporting the winning move, including promotions.
+    vector<Thread> team(3);
+    int queen = move_make(C7, C8, QUEEN), knight = move_make(C7, C8, KNIGHT);
+    team[0].completed = {queen, 20, 12};
+    team[1].completed = {knight, 10, 11};
+    team[2].root_move = knight;
+    if (select_result(team).move != queen) return 1;
+    team[2].completed = {knight, 30, 12};
+    auto pick = select_result(team);
+    if (pick.move != knight || pick.score != 30 || pick.depth != 12) return 1;
+    team[0].completed.score = INF - 3;
+    if (select_result(team).move != queen) return 1;
+    team[1].completed.score = INF - 1;
+    if (select_result(team).score != INF - 1) return 1;
+    team[0].completed.score = 5 - INF;
+    team[1].completed.score = 3 - INF;
+    if (select_result(team).score != 5 - INF) return 1;
+
     // Stop in the middle of a depth. Only the last completed PV may be reported.
     BOARD.startpos();
     TIME_START = now();
@@ -102,7 +170,8 @@ int regression_tests() {
     Thread engine {};
     ostringstream output;
     auto* previous = cout.rdbuf(output.rdbuf());
-    engine.start(0, 15);
+    LIMITS.depth = 14;
+    run_search(span(&engine, 1));
     cout.rdbuf(previous);
     string log = output.str();
     auto pv = log.rfind(" pv ");
