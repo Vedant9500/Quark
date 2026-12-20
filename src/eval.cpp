@@ -50,8 +50,10 @@ i32 PHASE[] { 0, 1, 1, 2, 4, 0 },
 i32 PST[6][64];
 #endif
 
+#ifndef QUARK_NNUE
 i32 get_data(i32 index) {
     auto data = DATA_STR;
 
     return data[index] + (data[index + INDEX_EG] - 32 << 16) - 32;
 }
+#endif

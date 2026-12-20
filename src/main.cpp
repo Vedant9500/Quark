@@ -107,6 +107,9 @@ i32 main(i32 argc, char *argv[]) {
 #else
 i32 main() {
 #endif
+#ifdef QUARK_NNUE
+    if (!nnue::load_file(getenv("QUARK_NET"))) return 1;
+#endif
     // Tables init
     mt19937_64 rng;
 

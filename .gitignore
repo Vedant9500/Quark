@@ -1,6 +1,9 @@
-# Engine binaries and generated mini sources
+# Engine binaries and generated nano/mini sources
 /quark
 /quark.exe
+/quark-nano
+/quark-nano-bench
+/quark-nano-bench.exe
 /quark-mini
 /quark-mini-bench
 /quark-mini-bench.exe
@@ -10,6 +13,9 @@
 /mini
 /mini.exe
 /mini.cpp
+/nnue/build/
+/nnue/runs/
+*.pt
 /tune
 /tune.exe
 /checkpoint.txt

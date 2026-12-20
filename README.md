@@ -59,14 +59,18 @@ a subset of UCI. Both builds generate all four promotions and count three
 occurrences for a repetition draw during search. The full engine also detects
 insufficient material and hashes en passant only when a legal capture exists.
 
-## Mini and tests
+## Nano, mini, and tests
 
-On Linux, `make mini` builds `quark-mini` using Bash and xz. The launcher
-compiles the embedded source with g++ at startup. Mini retains the smaller UCI
-interface and accepts clocks in the order `go wtime 30000 btime 30000`.
+On Linux, `make nano` builds the 4 KiB `quark-nano` binary using Bash and xz.
+The launcher compiles the embedded source with g++ at startup. Nano retains the
+smaller UCI interface and accepts clocks in the order
+`go wtime 30000 btime 30000`.
+
+After exporting weights, run `make mini` to build the 32 KiB quantized NNUE
+engine. See the [NNUE guide](nnue/README.md) for tests, training and export.
 
 Run `make check` with Python 3 installed to test move generation and UCI,
-compare mini against a reference build, and verify the 4 KiB size limit.
+compare nano against a reference build, and verify the 4 KiB size limit.
 See the [experiment log](docs/EXPERIMENTS.md) for benchmarks and match results.
 
 ## Acknowledgments

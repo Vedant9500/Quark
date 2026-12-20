@@ -41,7 +41,8 @@ int main(int argc, char *argv[])
     output += "#include <bits/stdc++.h>\n";
 
     // Unify all source code files
-    auto str = get_unified();
+    bool is_nnue = argc > 1 && std::string(argv[1]) == "nnue";
+    auto str = get_unified(is_nnue);
 
     // Remove OpenBench codes
     str = get_removed_ob(str, is_bench);
@@ -104,6 +105,8 @@ int main(int argc, char *argv[])
     if (!is_bench) {
         std::cout << output;
     }
+
+    if (is_nnue) return 0;
 
     auto file = std::ofstream("mini.cpp", std::ios::out);
 

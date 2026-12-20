@@ -14,24 +14,31 @@ BIN_X86_64_V1 := quark-$(OSNAME)-x86-64$(SUFFIX)
 BIN_X86_64_V2 := quark-$(OSNAME)-x86-64-v2$(SUFFIX)
 BIN_X86_64_V3 := quark-$(OSNAME)-x86-64-v3$(SUFFIX)
 
-.PHONY: quark mini tcec mini-bench v1 v2 v3 release minifier check tuner clean
+.PHONY: quark nano mini tcec nano-bench v1 v2 v3 release minifier check tuner clean
 
 quark:
 	g++ -DNDEBUG -std=c++23 -O3 -march=native -pthread $(OSFLAG) src/main.cpp -o $(EXE)$(SUFFIX)
 
-mini: minifier
-	./mini | ./compress.sh | cat launcher.sh - >quark-mini
-	chmod +x quark-mini
-	@echo compressed size: `du -b quark-mini`
+nano: minifier
+	./mini | ./compress.sh | cat launcher.sh - >quark-nano
+	chmod +x quark-nano
+	@echo compressed size: `du -b quark-nano`
+
+mini:
+	@if [ ! -f nnue/build/mini_net.bin ] || [ ! -f nnue/build/mini_meta.h ]; then \
+		echo "mini (32 KiB NNUE) weights not built yet. See nnue/README.md to train and export them." >&2; \
+		exit 1; \
+	fi
+	python3 nnue/pack_mini.py --net nnue/build/mini_net.bin --meta nnue/build/mini_meta.h --out quark-mini
 
 tcec: minifier
 	./mini tcec | ./compress.sh | cat launcher.sh - >quark-tcec
 	chmod +x quark-tcec
 	@echo compressed size: `du -b quark-tcec`
 
-mini-bench: minifier
+nano-bench: minifier
 	./mini bench
-	g++ -DNDEBUG -std=c++23 -O3 -march=native -pthread $(OSFLAG) mini.cpp -o quark-mini-bench$(SUFFIX)
+	g++ -DNDEBUG -std=c++23 -O3 -march=native -pthread $(OSFLAG) mini.cpp -o quark-nano-bench$(SUFFIX)
 
 v1:
 	g++ -DNDEBUG -std=c++23 -O3 -march=x86-64 -pthread $(OSFLAG) src/main.cpp -o $(BIN_X86_64_V1)
@@ -42,7 +49,7 @@ v2:
 v3:
 	g++ -DNDEBUG -std=c++23 -O3 -march=x86-64-v3 -pthread $(OSFLAG) src/main.cpp -o $(BIN_X86_64_V3)
 
-release: clean v1 v2 v3 mini tcec
+release: clean v1 v2 v3 nano tcec
 
 minifier:
 	g++ -O3 -std=c++23 $(OSFLAG) minifier/*.cpp -o mini$(SUFFIX)
@@ -55,8 +62,10 @@ tuner:
 
 clean:
 	@rm -f -- $(EXE)$(SUFFIX)
+	@rm -f -- quark-nano
 	@rm -f -- quark-mini
 	@rm -f -- quark-tcec
+	@rm -f -- quark-nano-bench$(SUFFIX)
 	@rm -f -- quark-mini-bench$(SUFFIX)
 	@rm -f -- $(BIN_X86_64_V1)
 	@rm -f -- $(BIN_X86_64_V2)

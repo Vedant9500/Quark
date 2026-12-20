@@ -17,9 +17,17 @@ struct Board {
         enpassant = SQUARE_NONE,
         board[64];
 
+#ifdef QUARK_NNUE
+    nnue::Acc acc;
+#endif
+
     null edit(i32 square, i32 piece) {
         // Remove any pieces that exist in this square
         i32 p = board[square];
+#ifdef QUARK_NNUE
+        if (p < PIECE_NONE) nnue::apply_piece(acc, p % 2, p / 2, square, -1);
+        if (piece < PIECE_NONE) nnue::apply_piece(acc, piece % 2, piece / 2, square, 1);
+#endif
 
         if (p < PIECE_NONE)
             pieces[p / 2] ^= 1ull << square,
@@ -455,6 +463,9 @@ struct Board {
 #else
     i32 eval() {
 #endif
+#ifdef QUARK_NNUE
+        return nnue::evaluate(acc, stm);
+#else
         i32 eval = trend / 2 + (trend / 4 << 16),
             phases[2] {};
 
@@ -632,6 +643,7 @@ struct Board {
                 8 + x
             ) / 16 * (24 - phase)
         ) / 24 + TEMPO;
+#endif
     }
 
 #ifdef OB_MINI

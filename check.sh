@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-make quark mini-bench
+make quark nano-bench
 ./quark bench
 python3 tests/uci.py ./quark
 check_perft() {
@@ -37,13 +37,13 @@ g++ -DOB_TEST -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$r
 g++ -DOB_TEST -DCHECK_MINI -DNDEBUG -std=c++23 -O3 -march=native -pthread src/main.cpp -o "$reference"
 "$reference" test
 nodes=$("$reference" bench | awk 'END{print $1}')
-mini_nodes=$(./quark-mini-bench bench | awk 'END{print $1}')
+mini_nodes=$(./quark-nano-bench bench | awk 'END{print $1}')
 if [ -z "$nodes" ] || [ "$nodes" != "$mini_nodes" ]; then
     echo "Minified bench $mini_nodes does not match reference bench $nodes" >&2
     exit 1
 fi
-echo "Mini and reference bench both searched $nodes nodes"
+echo "Nano and reference bench both searched $nodes nodes"
 
-make tcec mini
-wc -c quark-tcec quark-mini
-test "$(wc -c < quark-mini)" -le 4096
+make tcec nano
+wc -c quark-tcec quark-nano
+test "$(wc -c < quark-nano)" -le 4096

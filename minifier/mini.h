@@ -163,7 +163,13 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "popcount",
     "countr_zero",
     "byteswap",
-    "rotl"
+    "rotl",
+    "nnue",
+    "Acc",
+    "apply_piece",
+    "evaluate",
+    "load_file",
+    "getenv"
 };
 
 const inline std::vector<std::string> KEYWORDS_STATEMENT = {
@@ -354,7 +360,7 @@ inline std::string get_name(size_t index)
 };
 
 // Unifiy all the source code files into one
-inline std::string get_unified()
+inline std::string get_unified(bool nnue)
 {
     std::string result;
     
@@ -375,7 +381,27 @@ inline std::string get_unified()
         // Read each line
         std::string line;
 
+        // Select the mini evaluator before stripping the nested OB blocks.
+        int depth = 0;
+        bool skip = false;
         while (std::getline(file, line)) {
+            if (line.starts_with("#ifdef QUARK_NNUE") || line.starts_with("#ifndef QUARK_NNUE")) {
+                depth = 1;
+                skip = nnue == line.starts_with("#ifndef");
+                continue;
+            }
+            if (depth) {
+                if (line.starts_with("#if")) ++depth;
+                if (depth == 1 && line.starts_with("#else")) {
+                    skip = !skip;
+                    continue;
+                }
+                if (line.starts_with("#endif") && !--depth) {
+                    skip = false;
+                    continue;
+                }
+                if (skip) continue;
+            }
             // Skip line if it's including another file
             auto found = line.find("#include");
 
