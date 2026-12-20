@@ -385,9 +385,12 @@ inline std::string get_unified(bool nnue)
         int depth = 0;
         bool skip = false;
         while (std::getline(file, line)) {
-            if (line.starts_with("#ifdef QUARK_NNUE") || line.starts_with("#ifndef QUARK_NNUE")) {
+            if (line.starts_with("#ifdef QUARK_NNUE") || line.starts_with("#ifndef QUARK_NNUE") ||
+                line.starts_with("#ifdef OB_CORE") || line.starts_with("#ifndef OB_NNUE")) {
                 depth = 1;
-                skip = nnue == line.starts_with("#ifndef");
+                // OB_CORE selects the search rules shared by full and 32 KiB.
+                // OB_NNUE is reserved for the full engine's accumulator stack.
+                skip = !line.starts_with("#ifndef OB_NNUE") && nnue == line.starts_with("#ifndef");
                 continue;
             }
             if (depth) {

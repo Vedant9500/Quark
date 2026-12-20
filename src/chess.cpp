@@ -16,6 +16,7 @@ using HTable = i16[12][64];
 #ifdef OB
 #ifndef CHECK_MINI
 #define OB_FULL
+#define OB_CORE
 #endif
 #endif
 

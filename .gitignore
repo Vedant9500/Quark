@@ -1,6 +1,10 @@
 # Engine binaries and generated nano/mini sources
 /quark
 /quark.exe
+/quark-nnue
+/quark-nnue.exe
+/quark-nnue-pure
+/quark-nnue-pure.exe
 /quark-nano
 /quark-nano-bench
 /quark-nano-bench.exe

@@ -44,6 +44,18 @@ int regression_tests() {
         return 1;
     }
 
+#ifdef OB_NNUE
+    auto stack = make_unique<nnue::SearchStack>();
+    auto matches = [&](const Board& board, int ply) {
+        nnue::Acc ref;
+        nnue::refresh_from_board(board.board, ref);
+        const auto& cached = stack->get(ply);
+        return cached.v[0] == ref.v[0] && cached.v[1] == ref.v[1] &&
+               cached.base_white == ref.base_white &&
+               stack->score(ply, board.stm) == nnue::evaluate(ref, board.stm);
+    };
+#endif
+
     // Compare every stage with the full generator. Try each move as the
     // hash move, including underpromotions, castling and check evasions.
     auto worker = make_unique<Thread>();
@@ -57,6 +69,28 @@ int regression_tests() {
         Board board = position(fen);
         int all[MAX_MOVE], list[MovePicker::capacity], scores[MovePicker::capacity];
         int count = board.movegen(all, TRUE);
+#ifdef OB_NNUE
+        stack->reset(board);
+        for (int i = 0; i < count; ++i) {
+            Board child = board;
+            if (child.make(all[i])) continue;
+            stack->push(1, board, all[i]);
+            // Leave the parent pending, as happens when a move gives check.
+            int replies[MAX_MOVE];
+            int n = child.movegen(replies, TRUE);
+            for (int j = 0; j < n; ++j) {
+                Board grandchild = child;
+                if (grandchild.make(replies[j])) continue;
+                stack->push(2, child, replies[j]);
+                if (!matches(grandchild, 2)) return 1;
+            }
+            if (!matches(child, 1) || !matches(board, 0)) return 1;
+            stack->push(2, child, MOVE_NONE);
+            Board passed = child;
+            passed.stm ^= 1;
+            if (!matches(passed, 2)) return 1;
+        }
+#endif
         sort(all, all + count);
         for (int k = -1; k < count; ++k) {
             int hash = k < 0 ? MOVE_NONE : all[k];

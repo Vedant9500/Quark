@@ -66,8 +66,15 @@ The launcher compiles the embedded source with g++ at startup. Nano retains the
 smaller UCI interface and accepts clocks in the order
 `go wtime 30000 btime 30000`.
 
-After exporting weights, run `make mini` to build the 32 KiB quantized NNUE
-engine. See the [NNUE guide](nnue/README.md) for tests, training and export.
+After exporting weights, run `make nnue` for full search with an equal blend
+of NNUE and hand evaluation, or `make nnue-pure` for NNUE alone. Both embed
+the network and support the full UCI interface. `make quark` keeps the
+hand-evaluated baseline.
+
+`make mini` builds the 32 KiB engine with NNUE, increment-aware clocks and
+persistent history. It accepts `position startpos moves ...` and
+`go wtime 30000 btime 30000 winc 100 binc 100`. Send `ucinewgame` between
+games. See the [NNUE guide](nnue/README.md) for tests, training and export.
 
 Run `make check` with Python 3 installed to test move generation and UCI,
 compare nano against a reference build, and verify the 4 KiB size limit.

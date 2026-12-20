@@ -14,10 +14,32 @@ BIN_X86_64_V1 := quark-$(OSNAME)-x86-64$(SUFFIX)
 BIN_X86_64_V2 := quark-$(OSNAME)-x86-64-v2$(SUFFIX)
 BIN_X86_64_V3 := quark-$(OSNAME)-x86-64-v3$(SUFFIX)
 
-.PHONY: quark nano mini tcec nano-bench v1 v2 v3 release minifier check tuner clean
+.PHONY: quark nnue nnue-pure check-nnue nano mini tcec nano-bench v1 v2 v3 release minifier check tuner clean
 
 quark:
 	g++ -DNDEBUG -std=c++23 -O3 -march=native -pthread $(OSFLAG) src/main.cpp -o $(EXE)$(SUFFIX)
+
+NET ?= nnue/build/mini_net.bin
+NNUE_FLAGS ?= -march=native
+
+NNUE_CXX = g++ -DOB_NNUE -include nnue/build/embedded.h -DNDEBUG -std=c++23 -O3 $(NNUE_FLAGS) -pthread $(OSFLAG)
+
+.PHONY: embed-net
+embed-net:
+	mkdir -p nnue/build
+	python3 nnue/embed.py "$(NET)" >nnue/build/embedded.h
+
+nnue: embed-net
+	$(NNUE_CXX) src/main.cpp -o quark-nnue$(SUFFIX)
+
+nnue-pure: embed-net
+	$(NNUE_CXX) -DNNUE_ONLY src/main.cpp -o quark-nnue-pure$(SUFFIX)
+
+check-nnue: embed-net
+	$(NNUE_CXX) -DOB_TEST src/main.cpp -o nnue/build/test$(SUFFIX)
+	./nnue/build/test$(SUFFIX) test
+	python3 tests/uci.py ./nnue/build/test$(SUFFIX)
+	python3 nnue/test_nnue.py
 
 nano: minifier
 	./mini | ./compress.sh | cat launcher.sh - >quark-nano
@@ -64,6 +86,8 @@ clean:
 	@rm -f -- $(EXE)$(SUFFIX)
 	@rm -f -- quark-nano
 	@rm -f -- quark-mini
+	@rm -f -- quark-nnue$(SUFFIX)
+	@rm -f -- quark-nnue-pure$(SUFFIX)
 	@rm -f -- quark-tcec
 	@rm -f -- quark-nano-bench$(SUFFIX)
 	@rm -f -- quark-mini-bench$(SUFFIX)

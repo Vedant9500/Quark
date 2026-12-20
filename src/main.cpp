@@ -110,6 +110,12 @@ i32 main() {
 #ifdef QUARK_NNUE
     if (!nnue::load_file(getenv("QUARK_NET"))) return 1;
 #endif
+#ifdef OB_NNUE
+    if (!nnue::load_bytes(NETWORK, sizeof(NETWORK))) {
+        cerr << "Invalid embedded network\n";
+        return 1;
+    }
+#endif
     // Tables init
     mt19937_64 rng;
 
@@ -234,6 +240,9 @@ i32 main() {
     return uci();
 #else
     // Mini UCI
+#ifdef QUARK_NNUE
+    static Thread engine;
+#endif
     string token;
     cin >> token;
     cout << "uciok\n";
@@ -245,6 +254,12 @@ i32 main() {
         // Uci isready
         if (token[0] == 'i')
             cout << "readyok\n";
+#ifdef QUARK_NNUE
+        else if (token == "ucinewgame") {
+            engine = {};
+            memset(TTABLE, 0, 8ull << TT_BITS);
+        }
+#endif
         // Uci position
         else if (token[0] == 'p') {
             BOARD.startpos();
@@ -259,6 +274,18 @@ i32 main() {
         }
         // Uci go
         else if (token[0] == 'g') {
+#ifdef QUARK_NNUE
+            u64 remaining = 0, increment = 0, value;
+            while (tokens >> token >> value) {
+                if (token == (BOARD.stm ? "btime" : "wtime")) remaining = value;
+                if (token == (BOARD.stm ? "binc" : "winc")) increment = value;
+            }
+            STOP = FALSE;
+            TIME_START = now();
+            TIME_SOFT = remaining / 25 + increment * 3 / 4;
+            TIME_LIMIT = TIME_START + min(remaining * 2 / 5, TIME_SOFT * 7 / 2);
+            engine.start(0);
+#else
             tokens >> token >> TIME_LIMIT;
 
             if (BOARD.stm)
@@ -271,6 +298,7 @@ i32 main() {
 
             // Mini always runs one search and waits for it to finish.
             Thread{}.start(0);
+#endif
         }
         // Uci quit
         else if (token[0] == 'q')

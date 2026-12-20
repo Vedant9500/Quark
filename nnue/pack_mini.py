@@ -18,7 +18,7 @@ def engine_source() -> bytes:
     return subprocess.check_output(["./mini", "nnue"], cwd=ROOT)
 
 
-def check_meta(net: bytes, meta: str) -> int:
+def check_meta(net: bytes, meta: str) -> tuple[int, int]:
     raw = lzma.decompress(net, format=lzma.FORMAT_ALONE)
     h, inputs, enc, flags, qa, shift, out_shift = struct.unpack_from("<HHBBHBB", raw)
     expected = {
@@ -29,18 +29,18 @@ def check_meta(net: bytes, meta: str) -> int:
     actual = dict(re.findall(r"^#define NNUE_(\w+) (\d+)$", meta, re.MULTILINE))
     if not h or any(actual.get(k) != str(v) for k, v in expected.items()):
         raise ValueError("mini_meta.h does not match mini_net.bin")
-    return h
+    return h, shift
 
 
 def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple[bytes, int, int]:
-    hidden = check_meta(net, meta)
+    hidden, shift = check_meta(net, meta)
     if not custom:
         if b"nnue::evaluate(" not in source or b"nnue::load_file(" not in source:
             raise ValueError("Expected the NNUE minifier target")
         runtime = (ROOT / "nnue/mini_eval.h").read_text()
         runtime = re.sub(r"//.*|#pragma once", "", runtime)
         runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
-        source = f"#define NNUE_HIDDEN {hidden}\n{runtime}\n".encode() + source
+        source = f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n{runtime}\n".encode() + source
     src = subprocess.run(
         ["xz", "--format=lzma", "--lzma1=preset=9e,lc=2,lp=0,pb=0"],
         input=source, capture_output=True, check=True,

@@ -1,5 +1,9 @@
 #include "board.cpp"
 
+#ifdef OB_NNUE
+#include "../nnue/full_eval.h"
+#endif
+
 // History
 null update_history(i16& entry, i32 bonus) {
     entry += bonus - entry * abs(bonus) / HIST_MAX;
@@ -33,6 +37,9 @@ alignas(64) atomic<u64> HELPER_NODES;
 
 // Search thread
 struct Thread {
+#ifdef OB_NNUE
+    nnue::SearchStack net;
+#endif
     HTable nhist[6],
         conthist[12][64],
         *stack_conthist[STACK_SIZE];
@@ -120,11 +127,23 @@ struct Thread {
 #ifdef OB
         // Evaluate while the TT prefetch from make() is in flight. A TT
         // cutoff can discard this work, so leave history lookups until later.
+#ifndef OB_NNUE
         const i32 static_eval = board.checkers ? 0 : board.eval();
+#endif
         TTProbe slot(board.hash);
         TTEntry tt = slot.entry;
 #else
+#ifdef QUARK_NNUE
+        // Two slots per bucket, with the same 8 MiB total capacity.
+        i32 slot = board.hash >> TT_SHIFT & -2;
+        if (TTABLE[slot].key != i16(board.hash) &&
+            (TTABLE[slot + 1].key == i16(board.hash) ||
+             TTABLE[slot].key && (!TTABLE[slot + 1].key || TTABLE[slot].depth > TTABLE[slot + 1].depth)))
+            slot++;
+        TTEntry tt = TTABLE[slot];
+#else
         TTEntry tt = TTABLE[board.hash >> TT_SHIFT];
+#endif
         if (tt.key != i16(board.hash))
             tt = {};
 #endif
@@ -144,6 +163,9 @@ struct Thread {
         
         // Check guard
         if (!board.checkers) {
+#ifdef OB_NNUE
+            const i32 static_eval = net.search_eval(ply, board);
+#endif
 #ifdef OB
             eval = stack_eval[ply] = static_eval +
 #else
@@ -188,6 +210,9 @@ struct Thread {
                 child.enpassant = SQUARE_NONE;
                 child.halfmove = 0;
 
+#ifdef OB_NNUE
+                net.push(ply + 1, board, MOVE_NONE);
+#endif
                 stack_conthist[ply + 4] = conthist[WHITE_PAWN];
 
                 score = -search(child, -beta, -alpha, ply + 1, depth - 4 - depth / 3);
@@ -262,7 +287,7 @@ struct Thread {
 
             // Quiet scores only decrease. After either test fails, only losing
             // captures can still matter.
-#ifdef OB_FULL
+#ifdef OB_CORE
             if (ply && !is_pv && best > -WIN && is_quiet &&
 #else
             if (ply && best > -WIN && is_quiet &&
@@ -276,7 +301,7 @@ struct Thread {
             }
 
             // SEE pruning in pvsearch
-#ifdef OB_FULL
+#ifdef OB_CORE
             if (ply && !is_pv && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
 #else
             if (ply && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
@@ -293,12 +318,12 @@ struct Thread {
                 continue;
 
             // Singular extension
-#ifdef OB_FULL
+#ifdef OB_CORE
             if (ply && depth > 5 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
 #else
             if (ply && depth > 3 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
 #endif
-#ifdef OB_FULL
+#ifdef OB_CORE
                 // Require a larger gap to extend deeper lines.
                 i32 singular_beta = tt.score - depth;
 #else
@@ -318,7 +343,7 @@ struct Thread {
                         (!is_pv && score < singular_beta - 33 && is_quiet);
                 // The exclusion search only tested this threshold. Use
                 // that lower bound for a multicut, even if it overshot.
-#ifdef OB_FULL
+#ifdef OB_CORE
                 else if (singular_beta >= beta)
                     return singular_beta;
                 else if (tt.score >= beta)
@@ -329,6 +354,10 @@ struct Thread {
 #endif
             }
 
+#ifdef OB_NNUE
+            // The same-ply singular search above can overwrite the child frame.
+            net.push(ply + 1, board, move);
+#endif
             // Update stack
             stack_conthist[ply + 4] = &conthist[board.board[move_from(move)]][move_to(move)];
 
@@ -476,7 +505,11 @@ struct Thread {
                         i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)),
                         u8(min(depth, 255)), u8(bound)});
 #else
+#ifdef QUARK_NNUE
+            TTABLE[slot] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound) };
+#else
             TTABLE[board.hash >> TT_SHIFT] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound) };
+#endif
 #endif
 
         return best;
@@ -498,8 +531,16 @@ struct Thread {
             fill_n(nodes_table, 4096, 0);
         cutoff_count[0] = 0;
 #endif
+#ifdef QUARK_NNUE
+        nodes = 0;
+        memset(nodes_table, 0, sizeof(nodes_table));
+        i32 completed_move = 0;
+#endif
         i32 score = 0;
         Board board = BOARD;
+#ifdef OB_NNUE
+        net.reset(board);
+#endif
 #ifdef OB
         copy_n(VISITED, VISITED_COUNT, visited);
 #endif
@@ -533,7 +574,7 @@ struct Thread {
                     break;
 
                 // Scale delta
-#ifdef OB_FULL
+#ifdef OB_CORE
                 delta += delta / 3 + 4;
 #else
                 board.trend = clamp(board.stm ? -score : score, -81, 81);
@@ -546,6 +587,9 @@ struct Thread {
 
 #ifdef OB_FULL
             board.trend = clamp(board.stm ? -score : score, -81, 81);
+#endif
+#ifdef QUARK_NNUE
+            completed_move = BEST_MOVE;
 #endif
             // Print info
 #ifdef OB
@@ -581,6 +625,9 @@ struct Thread {
 #ifdef OB
         if (id) HELPER_NODES.fetch_add(nodes & 4095, memory_order_relaxed);
 #else
+#ifdef QUARK_NNUE
+        if (completed_move) BEST_MOVE = completed_move;
+#endif
         // Return best move
 #ifdef OB_MINI
         if (!BENCH)

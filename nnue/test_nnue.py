@@ -1,4 +1,5 @@
 """Run with python3 nnue/test_nnue.py. No external datasets or GPU needed."""
+import itertools
 import json
 import random
 import subprocess
@@ -193,10 +194,19 @@ class PipelineTests(unittest.TestCase):
         exe = self.folder / "mini engine"
         exe.write_bytes(data)
         exe.chmod(0o700)
-        commands = "uci\nisready\nposition startpos moves e2e4 d7d5 e4d5\ngo wtime 500 btime 500\nquit\n"
+        commands = (
+            "uci\nisready\nucinewgame\nposition startpos moves e2e4 d7d5 e4d5\n"
+            "go binc 10 winc 5 btime 500 wtime 1000\n"
+            "position startpos moves e2e4 d7d5 e4d5 d8d5\ngo wtime 500 btime 500\n"
+            "ucinewgame\nposition startpos\ngo wtime 500 btime 500\nquit\n"
+        )
         output = subprocess.check_output([exe], input=commands, text=True, timeout=60)
         self.assertIn("readyok", output)
-        self.assertRegex(output, r"bestmove [a-h][1-8][a-h][1-8]")
+        searches = output.split("bestmove ")
+        self.assertEqual(len(searches), 4)
+        for info, response in itertools.pairwise(searches):
+            self.assertRegex(response, r"^[a-h][1-8][a-h][1-8]")
+            self.assertEqual(info.split()[-1], response.split()[0])
 
 
 if __name__ == "__main__":

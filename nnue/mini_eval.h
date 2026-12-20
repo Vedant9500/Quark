@@ -43,6 +43,15 @@ struct Net {
 
 inline Net NET;
 
+// Known at build time for embedded nets. Keep runtime sizes for standalone readers.
+inline int width() {
+#ifdef NNUE_HIDDEN
+    return NNUE_HIDDEN;
+#else
+    return NET.hdr.hidden;
+#endif
+}
+
 struct Acc {
 #ifdef NNUE_HIDDEN
     // Board copies during search must not allocate.
@@ -77,7 +86,7 @@ inline int feat_idx(int piece_color, int piece_type, int sq, int perspective) {
 }
 
 inline void apply_piece(Acc& acc, int piece_color, int piece_type, int sq, int sign) {
-    const int h = NET.hdr.hidden;
+    const int h = width();
     const int iw = feat_idx(piece_color, piece_type, sq, 0);
     const int ib = feat_idx(piece_color, piece_type, sq, 1);
     const int8_t* ww = NET.w_ft.data() + iw * h;
@@ -155,6 +164,9 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
 #ifdef NNUE_HIDDEN
     if (hdr.hidden != NNUE_HIDDEN) return false;
 #endif
+#ifdef NNUE_S_SHIFT
+    if (hdr.s_shift != NNUE_S_SHIFT) return false;
+#endif
     size_t off = sizeof(Header);
     const size_t h = hdr.hidden;
     const size_t n_in = hdr.num_inputs;
@@ -214,23 +226,28 @@ inline bool load_file(const char* path) {
 }
 
 inline int32_t evaluate(const Acc& acc, int stm) {
-    const int h = NET.hdr.hidden;
-    const int32_t qa = NET.hdr.qa;
-    const int16_t* a_stm = acc.v[stm].data();
-    const int16_t* a_ntm = acc.v[stm ^ 1].data();
-    const uint16_t* sq = NET.s_q.data();
-    const int16_t* bf = NET.b_ft_q.data();
-    const int16_t* wo = NET.w_out_q.data();
-
+    const int h = width();
+#ifdef NNUE_S_SHIFT
+    constexpr int shift = NNUE_S_SHIFT;
+#else
+    const int shift = NET.hdr.s_shift;
+#endif
+    const int half = (1 << shift) / 2;
     int64_t sum = NET.hdr.b_out_q;
-    const int s_shift = NET.hdr.s_shift;
-    const int32_t half_s = s_shift > 0 ? (1 << (s_shift - 1)) : 0;
-    for (int j = 0; j < h; ++j) {
-        int32_t x0 = std::clamp<int32_t>(bf[j] + ((int32_t(a_stm[j]) * int32_t(sq[j]) + half_s) >> s_shift), 0, qa);
-        int32_t x1 = std::clamp<int32_t>(bf[j] + ((int32_t(a_ntm[j]) * int32_t(sq[j]) + half_s) >> s_shift), 0, qa);
-        sum += int64_t(x0 * x0) * int64_t(wo[j]) + int64_t(x1 * x1) * int64_t(wo[h + j]);
+    // With QA=256 each signed product fits int32, including -32768 * 256^2.
+    // Widen before summing. Fixed h and shift let the compiler vectorize
+    // the two reductions independently, including non-multiple SIMD tails.
+    for (int p = 0; p < 2; ++p) {
+        const auto* a = acc.v[stm ^ p].data();
+        const auto* w = NET.w_out_q.data() + p * h;
+        int64_t dot = 0;
+        for (int j = 0; j < h; ++j) {
+            const int x = std::clamp(NET.b_ft_q[j] + ((a[j] * NET.s_q[j] + half) >> shift), 0, 256);
+            dot += int64_t(x * x * w[j]);
+        }
+        sum += dot;
     }
-    int64_t cp = (sum * int64_t(NET.hdr.out_mul)) >> NET.hdr.out_shift;
+    int64_t cp = (sum * NET.hdr.out_mul) >> 32;
     if (NET.hdr.flags & 1)
         cp += stm ? -acc.base_white : acc.base_white;
     return int32_t(cp);
