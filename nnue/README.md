@@ -69,6 +69,12 @@ interleaves shuffled shards from each directory in proportion to shard count.
 `--positions` caps rows after excluding validation boards. The log records
 this count as `seen`. The trainer skips positions in check and scores outside
 `-10000 < v_cp < 10000`, then logs the remaining examples as `kept`.
+`REC_DT_V2` also stores the top-12 moves at `[96:120]` (`to = m & 63`,
+`from = (m >> 6) & 63`, `promo = m >> 12`) and their sorted centipawn scores
+at `[120:144]`. Use `--tactical-filter quiet` (skip best-move captures, en
+passant, and promotions), `--tactical-filter quiet_strict` (also skip
+`best_gives_check`, `flags & 4`), or `--tactical-weight <0..1>` to downweight
+non-quiet rows.
 `--epochs` limits passes through the files. The last partial batch is used.
 Horizontal augmentation applies only without castling or en passant rights.
 
@@ -95,15 +101,19 @@ network must fit alongside the actual launcher and engine. A 28 KiB network
 can exceed the total budget. Recheck size after training because compression
 depends on the weights.
 
-The example below uses the `ht128_sp` settings. Choose the configuration from
-the sweep before committing to the long run.
+The example below matches the current best `h96_l1_16_b8_4ep_qs` network
+(`768 -> 96x2 -> 16 -> 8 buckets`, `int4`, `ENC_I4_2D_COL`). Choose the
+configuration from the sweep before committing to the long run.
 
 ```sh
-python3 nnue/train.py --device cuda --quant ternary --hidden 128 --hybrid \
-  --ternary-thresh 1.25 --sparsity-l1 1e-4 \
-  --positions 150000000 --out /mnt/games/quark-nnue/runs/ht128.pt
+python3 nnue/train.py --device cuda --quant int4 --hidden 96 --l1 16 \
+  --out-buckets 8 --tactical-filter quiet_strict \
+  --tv-reg 8.5e-4 --mir-reg 4.2e-4 --sparsity-l1 2.4e-4 --ema 0.999 \
+  --lr 4e-3 --min-lr 1e-4 --wd 1e-4 --batch 16384 \
+  --epochs 4 --positions 610000000 --eval-every 1500 \
+  --out /mnt/games/quark-nnue/v3/h96_l1_16_b8_4ep_qs.pt
 
-python3 nnue/export.py /mnt/games/quark-nnue/runs/ht128.pt --tune-lzma
+python3 nnue/export.py /mnt/games/quark-nnue/v3/h96_l1_16_b8_4ep_qs.pt --tune-lzma
 make mini
 ```
 
@@ -111,6 +121,31 @@ Export checks the first 2,048 validation rows by default and chooses the
 smallest LZMA encoding. It writes `nnue/build/mini_net.bin` and
 `nnue/build/mini_meta.h`. Use `--full-out PATH` for the uncompressed row-major
 payload accepted by `nnue::load_file` in `mini_eval.h`.
+
+## Current best network: h96_l1_16_b8_4ep_qs
+
+Adding the `L1=16` (`int4`) + 8 piece-count output buckets head, `ENC_I4_2D_COL`
+2D-predictor encoding, TV/mirror/L1 regularization with EMA, and strict quiet
+filtering (`--tactical-filter quiet_strict`) produced `h96_l1_16_b8_4ep_qs`:
+
+- Packed `quark-mini`: **30,515 B** (`launcher=241 + src_xz=6,305 + net_xz=23,969`,
+  **2.60 bpw**, **2,253 B free**).
+- Exact AVX2 alignment: `2 * 96 = 192 = 6 * 32` (no tail padding). Median
+  bench throughput is **3,692,321 NPS** (`+3.4%` vs `H=92` `d3`, `+5.9%` vs
+  `H=100` which pads `200 -> 224`).
+
+Fastchess matches at `1+0.01` on `8moves_v3.pgn` (`Threads=1`, `Hash=8`):
+
+| Candidate | Opponent | Games | W / D / L | Score | Fastchess Elo ± 95% CI |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full pure `h96_4ep_qs` | Full 50/50 blend `h96_q` | 400 | 150 / 163 / 87 | 57.88% | +55.18 ± 25.66 |
+| Full 50/50 blend `h96_4ep_qs` | Full 50/50 blend `h92_d3` | 400 | 115 / 213 / 72 | 55.38% | +37.49 ± 23.38 |
+| Full 50/50 blend `h96_4ep_qs` | Full 50/50 blend `h96_q` | 400 | 117 / 193 / 90 | 53.37% | +23.49 ± 23.07 |
+| Full 50/50 blend `h96_q` | Full 50/50 blend `h92_d3` | 400 | 112 / 193 / 95 | 52.12% | +14.77 ± 23.27 |
+| Full pure `h96_qs` | Full HCE | 200 | 99 / 64 / 37 | 65.50% | +111.37 ± 40.73 |
+| Full 50/50 blend `h96_q` | Full HCE | 200 | 86 / 89 / 25 | 65.25% | +109.45 ± 38.44 |
+| Mini `h96_4ep_qs` | Mini `h96_q` | 200 | 59 / 87 / 54 | 51.25% | +8.69 ± 35.98 |
+| Mini `h96_q` | Mini `i4_84_2ep` (`ENC_I4_2D_COL`) | 200 | 121 / 47 / 32 | 72.25% | +166.23 ± 44.88 |
 
 ## Search experiments with i4_84_2ep
 

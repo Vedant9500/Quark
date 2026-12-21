@@ -137,10 +137,14 @@ def decode_batch_gpu(
     max_cp: int = 10000,
     skip_checks: bool = True,
     max_pieces: int = 32,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Decode a `(B, 160)` uint8 tensor on GPU into `(stm_idx, ntm_idx, v_cp, wdl_game)`.
+    tactical_filter: str = "none",
+    return_quiet: bool = False,
+) -> tuple[torch.Tensor, ...] | None:
+    """Decode a `(B, 160)` uint8 tensor on GPU into `(stm_idx, ntm_idx, v_cp, wdl_game[, is_quiet])`.
 
     Returns `stm_idx` and `ntm_idx` of shape `(B', max_pieces)` (padded with `num_inputs`).
+    REC_DT_V2 move bytes [96:98] encode best move `m0`: `to = m0 & 63`, `from = (m0 >> 6) & 63`.
+    `tactical_filter`: "none" | "quiet" (skip cap/ep/promo) | "quiet_strict" (+ skip best_gives_check).
     """
     # Widen before abs: abs(int16(-32768)) wraps and admits CP_PAD.
     v_cp = raw[:, 144:146].contiguous().view(torch.int16).squeeze(1).int()
@@ -153,18 +157,49 @@ def decode_batch_gpu(
     raw = raw.index_select(0, rows)
     v_cp = v_cp.index_select(0, rows)
 
+    boards = raw[:, :64]
+    is_quiet = None
+    if tactical_filter != "none" or return_quiet:
+        m0 = raw[:, 96:98].contiguous().view(torch.uint16).squeeze(1).long()
+        to = m0 & 63
+        frm = (m0 >> 6) & 63
+        ar = torch.arange(len(raw), device=raw.device)
+        src_p = boards[ar, frm]
+        dst_p = boards[ar, to]
+        is_cap = (dst_p >= 7) & (dst_p <= 12)
+        is_ep = (src_p == 1) & (dst_p == 0) & ((frm & 7) != (to & 7))
+        is_promo = (src_p == 1) & (to >= 56)
+        is_quiet = (~is_cap) & (~is_ep) & (~is_promo)
+        if tactical_filter == "quiet_strict" or return_quiet:
+            is_quiet_strict = is_quiet & ((raw[:, 155] & 4) == 0)
+            if tactical_filter == "quiet_strict":
+                is_quiet = is_quiet_strict
+        if tactical_filter in ("quiet", "quiet_strict"):
+            qrows = is_quiet.nonzero(as_tuple=True)[0]
+            if qrows.numel() == 0:
+                return None
+            raw = raw.index_select(0, qrows)
+            v_cp = v_cp.index_select(0, qrows)
+            boards = raw[:, :64]
+            is_quiet = is_quiet.index_select(0, qrows)
+        elif tactical_filter != "none":
+            raise ValueError(f"Unknown tactical_filter: {tactical_filter}")
+        elif return_quiet:
+            is_quiet = is_quiet_strict
+
     # Select occupied squares before the LUT lookups. Any selected empty
     # squares map to the padding index. Mirroring changes only the square.
-    boards = raw[:, :64]
     pieces, squares = boards.topk(max_pieces, dim=1, sorted=False)
     if mirror_aug and num_inputs != 384:
         can_mir = (raw[:, 150] == 0) & (raw[:, 151] == 0)
-        do_mir = can_mir & (torch.rand(len(rows), device=raw.device) < 0.5)
+        do_mir = can_mir & (torch.rand(len(raw), device=raw.device) < 0.5)
         squares ^= do_mir[:, None].long() * 7
     pieces = pieces.long()
     stm_idx = stm_lut_t[pieces, squares]
     ntm_idx = ntm_lut_t[pieces, squares]
     wdl_game = raw[:, 154]
+    if return_quiet:
+        return stm_idx, ntm_idx, v_cp.float(), wdl_game, is_quiet
     return stm_idx, ntm_idx, v_cp.float(), wdl_game
 
 

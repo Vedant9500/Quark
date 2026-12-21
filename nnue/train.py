@@ -105,6 +105,10 @@ def main():
     ap.add_argument("--wdl-blend", type=float, default=0.0, help="Blend with game WDL when present (0..1)")
     ap.add_argument("--out-scale-cp", type=float, default=400.0)
     ap.add_argument("--no-mirror", action="store_true")
+    ap.add_argument("--tactical-filter", choices=["none", "quiet", "quiet_strict"], default="none",
+                    help="Filter non-quiet positions using REC_DT_V2 best move & flags")
+    ap.add_argument("--tactical-weight", type=float, default=1.0,
+                    help="Loss weight (<1.0) for non-quiet positions when not filtered out")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--seed", type=int, default=42)
@@ -115,6 +119,8 @@ def main():
         ap.error("positions, batch, epochs, eval-every and val-rows must be positive")
     if not 0 <= args.wdl_blend <= 1 or not (0 < args.wdl_scale < math.inf):
         ap.error("wdl-blend must be in [0, 1] and wdl-scale must be finite and positive")
+    if not (0.0 < args.tactical_weight <= 1.0):
+        ap.error("tactical-weight must be in (0, 1]")
     if not (0 <= args.min_lr <= args.lr < math.inf and args.lr > 0
             and 0 <= args.sparsity_l1 < math.inf and 0 <= args.wd < math.inf):
         ap.error("invalid learning rate, weight decay or sparsity penalty")
@@ -234,13 +240,19 @@ def main():
     for raw_np in streamer:
         seen += len(raw_np)
         raw_t = torch.from_numpy(raw_np).to(device, non_blocking=True)
+        use_tac_wt = args.tactical_weight < 1.0 and args.tactical_filter == "none"
         dec = decode_batch_gpu(
             raw_t, stm_lut_t, ntm_lut_t, cfg.num_inputs,
             mirror_aug=not args.no_mirror, max_cp=10000, skip_checks=True,
+            tactical_filter=args.tactical_filter, return_quiet=use_tac_wt,
         )
         if dec is None:
             continue
-        stm_idx, ntm_idx, v_cp, wdl_game = dec
+        if use_tac_wt:
+            stm_idx, ntm_idx, v_cp, wdl_game, is_quiet = dec
+        else:
+            stm_idx, ntm_idx, v_cp, wdl_game = dec
+            is_quiet = None
 
         lr = get_lr(step)
         for pg in opt.param_groups:
@@ -252,7 +264,12 @@ def main():
             g_val = wdl_game.float() * 0.5
             t_wdl = torch.where(wdl_game <= 2, torch.lerp(t_wdl, g_val, args.wdl_blend), t_wdl)
 
-        loss = (p_wdl - t_wdl).square().mean()
+        sq_err = (p_wdl - t_wdl).square()
+        if is_quiet is not None:
+            rw = torch.where(is_quiet, 1.0, args.tactical_weight)
+            loss = (sq_err * rw).sum() / rw.sum()
+        else:
+            loss = sq_err.mean()
         if args.sparsity_l1 > 0.0:
             loss = loss + args.sparsity_l1 * model.ft_weight.abs().mean()
         if args.tv_reg > 0.0 or args.mir_reg > 0.0:
