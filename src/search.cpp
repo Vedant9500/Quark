@@ -629,11 +629,13 @@ struct Thread {
                     STOP = true;
             }
 #else
+#ifndef QUARK_NANO
 #ifdef OB_MINI
             if (!BENCH)
 #endif
             cout << "info depth " << depth << " score cp " << score << " pv ",
                 cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(" nbrq"[move_promo(BEST_MOVE)]) << endl;
+#endif
             if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
 #ifdef QUARK_NANO
                 break;
@@ -657,8 +659,7 @@ struct Thread {
 #ifdef OB_MINI
         if (!BENCH)
 #endif
-            cout << "bestmove ",
-            cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(" nbrq"[move_promo(BEST_MOVE)]) << endl;
+            printf("bestmove %c%c%c%c%c\n", 97 + move_from(BEST_MOVE) % 8, 49 + move_from(BEST_MOVE) / 8, 97 + move_to(BEST_MOVE) % 8, 49 + move_to(BEST_MOVE) / 8, " nbrq"[move_promo(BEST_MOVE)]);
 #endif
     }
 };

@@ -120,10 +120,15 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "cout",
     "put",
     "endl",
+    "printf",
+    "puts",
     "__builtin_ctzll",
     "__builtin_popcountll",
     "__builtin_bswap64",
     "__builtin_prefetch",
+    "__builtin_ia32_pext_di",
+    "__attribute__",
+    "always_inline",
     "vector",
     "abs",
     "istream",
@@ -348,9 +353,9 @@ inline bool is_function(const std::vector<std::string>& tokens, size_t index)
 inline std::string get_name(size_t index, bool nano)
 {
     // The two source streams compress best with different identifier orders.
-    // Select each alphabet by swapping letters and measuring the LZMA output.
+    // Select each alphabet by swapping letters and measuring the Brotli output.
     const std::string_view alphabet = nano ?
-        "etcPrufmipdWglaqnyxzXUFZwhVbsMHTGjK_CQovkERNILAJYSODB0123456789" :
+        "toapcJjisNrbkqhXnwvdTulSKVeQgLxRmfUEHOzyWP_MBZYGDICAF0123456789" :
         "etrcouanpiqW_YfyZbRlzxVHmsSdkUDCBwKMXFEjJgTIOvNLQPAhG0123456789";
     const auto letters = alphabet.size() - 10;
 

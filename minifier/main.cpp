@@ -38,7 +38,7 @@ int main(int argc, char *argv[])
     // Create output file
     std::string output;
 
-    output += "#include <bits/stdc++.h>\n";
+    output += "#include<bits/stdc++.h>\n";
 
     // Unify all source code files
     bool is_nnue = argc > 1 && std::string(argv[1]) == "nnue";
@@ -96,6 +96,11 @@ int main(int argc, char *argv[])
 
     // Remove redundant math stuffs
     tokens = get_removed_redundant_math(tokens);
+    if (nano) {
+        for (auto& token : tokens) {
+            if (token.ends_with("ull")) token.replace(token.size() - 3, 3, "ul");
+        }
+    }
 
     // Add to output
     for (auto& token : tokens) {

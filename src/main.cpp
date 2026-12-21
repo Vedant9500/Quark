@@ -120,8 +120,11 @@ i32 main() {
     mt19937_64 rng;
 
     for (i32 i = 0; i < 832; i++)
-        KEYS[i / 64][i % 64] = rng(),
-        DIAG[0][i % 64 ^ 56] = BSWAP(DIAG[1][i % 64] = ray(1ull << i % 64, 0, se) | ray(1ull << i % 64, 0, nw));
+        KEYS[i / 64][i % 64] = rng();
+#ifdef OB
+    for (i32 i = 0; i < 64; i++)
+        DIAG[0][i ^ 56] = BSWAP(DIAG[1][i] = ray(1ull << i, 0, se) | ray(1ull << i, 0, nw));
+#endif
 
 #ifdef OB
     CASTLE_MASK[H1] = CASTLED_WK;
@@ -148,6 +151,40 @@ i32 main() {
     for (i32 d = 2; d < 64; d++)
         for (i32 l = 1; l < 64; l++)
             REDt[d][l] = log(d) * log(l + 1) * LMR_FACTOR + LMR_BASE;
+#endif
+
+#ifdef QUARK_NANO
+    CASTLE_MASK[H1] = CASTLED_WK;
+    CASTLE_MASK[A1] = CASTLED_WQ;
+    CASTLE_MASK[H8] = CASTLED_BK;
+    CASTLE_MASK[A8] = CASTLED_BQ;
+    u64* next = SLIDERS;
+    for (i32 sq = 0; sq < 64; sq++) {
+        for (i32 type = PAWN; type < TYPE_NONE; type++)
+            PST[type][sq] = MATERIAL[type] + (
+                get_data(type * 8 + sq / 8 + INDEX_PST_RANK) +
+                get_data(type * 8 + sq % 8 + INDEX_PST_FILE) + OFFSET_PST
+            ) * SCALE;
+        u64 bit = 1ull << sq, file = ~0ull/255 << (sq % 8), rank = 0xffull << (sq & -8);
+        u64 edges = (0xff000000000000ffull & ~rank) | (~0ull/255*129 & ~file);
+        auto& table = ATTACKS[sq];
+        table.king = north(bit) | south(bit) | east(bit) | west(bit) | nw(bit) | ne(bit) | sw(bit) | se(bit);
+        table.knight = north(nw(bit) | ne(bit)) | south(sw(bit) | se(bit)) | east(ne(bit) | se(bit)) | west(nw(bit) | sw(bit));
+        table.bishop_mask = (ray(bit, 0, nw) | ray(bit, 0, ne) | ray(bit, 0, sw) | ray(bit, 0, se)) & ~edges;
+        table.rook_mask = (file | rank) & ~bit & ~edges;
+        auto fill = [&](u64 mask, auto attacks) {
+            u64* start = next;
+            u64 occ = 0;
+            do *next++ = attacks(occ); while (occ = (occ - mask) & mask);
+            return start;
+        };
+        table.bishop = fill(table.bishop_mask, [&](u64 occ) {
+            return ray(bit, occ, nw) | ray(bit, occ, ne) | ray(bit, occ, sw) | ray(bit, occ, se);
+        });
+        table.rook = fill(table.rook_mask, [&](u64 occ) {
+            return ray(bit, occ, north) | ray(bit, occ, south) | ray(bit, occ, east) | ray(bit, occ, west);
+        });
+    }
 #endif
 
 #ifdef OB
@@ -184,7 +221,9 @@ i32 main() {
                 return hyperbola(bit, occ, bit ^ file) | ray(bit, occ, east) | ray(bit, occ, west);
             });
         }
+#ifndef QUARK_NANO
         if (next != end(SLIDERS)) abort();
+#endif
     }
 #endif
 #endif
@@ -247,26 +286,22 @@ i32 main() {
     static Thread engine;
 #endif
     string token;
-    cin >> token;
-    cout << "uciok\n";
+    puts("uciok");
 
-    for (; getline(cin, token);) {
+    while (getline(cin, token)) {
         stringstream tokens(token);
         tokens >> token;
 
         // Uci isready
         if (token[0] == 'i')
-            cout << "readyok\n";
+            puts("readyok");
 #ifdef QUARK_NNUE
         else if (token == "ucinewgame") {
             engine = {};
             memset(TTABLE, 0, 8ull << TT_BITS);
         }
 #endif
-#ifdef QUARK_NANO
-        else if (token[0] == 'u')
-            engine = {};
-#endif
+
         // Uci position
         else if (token[0] == 'p') {
             BOARD.startpos();

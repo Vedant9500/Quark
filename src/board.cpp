@@ -250,14 +250,7 @@ struct Board {
             edit((from + to) / 2, WHITE_ROOK + stm);
         }
 
-#ifdef OB
         castled |= CASTLE_MASK[from] | CASTLE_MASK[to];
-#else
-        if (from == H1 || to == H1) castled |= CASTLED_WK;
-        if (from == A1 || to == A1) castled |= CASTLED_WQ;
-        if (from == H8 || to == H8) castled |= CASTLED_BK;
-        if (from == A8 || to == A8) castled |= CASTLED_BQ;
-#endif
 
         hash ^= KEYS[PIECE_NONE][castled];
         hash ^= KEYS[PIECE_NONE][0];
@@ -545,11 +538,7 @@ struct Board {
                     eval += PST[type][square];
                     {
 #else
-                    eval += MATERIAL[type] + (
-                        get_data(type * 8 + square / 8 + INDEX_PST_RANK) +
-                        get_data(type * 8 + square % 8 + INDEX_PST_FILE) +
-                        OFFSET_PST
-                    ) * SCALE;
+                    eval += PST[type][square];
                     if (!type) {
                         // The loop already guarantees a friendly pawn on square.
 #ifdef QUARK_NANO
@@ -560,7 +549,7 @@ struct Board {
                             eval += (get_data(square / 8 + INDEX_PHALANX) + OFFSET_PHALANX) * SCALE;
 
                         // Passed pawn (ahead only, excluding own square)
-                        if (!(0x101010101010101u << square + 8 & (pawns_them | pawns_threats)))
+                        if (!(~0ull/255 << square + 8 & (pawns_them | pawns_threats)))
                             eval += (
                                 // Passed pawn
                                 get_data(square / 8 + INDEX_PASSER) +
@@ -589,11 +578,11 @@ struct Board {
                         eval += POPCNT(mobility & colors[!color] & ~pieces[PAWN]) * S(22, 8);
 #endif
                         // Open file
-                        if (!(0x101010101010101u << square % 8 & pieces[PAWN]))
+                        if (!(~0ull/255 << square % 8 & pieces[PAWN]))
                             eval += (type > QUEEN) * KING_OPEN + (type == ROOK) * ROOK_OPEN;
 
                         // Semi open file
-                        if (!(0x101010101010101u << square % 8 & pawns_us))
+                        if (!(~0ull/255 << square % 8 & pawns_us))
                             eval += (type > QUEEN) * KING_SEMIOPEN + (type == ROOK) * ROOK_SEMIOPEN;
 
                         if (type > QUEEN)
@@ -604,17 +593,17 @@ struct Board {
                             eval += POPCNT(mobility & attack(1ull << king_them, 0, KING)) * (get_data(type + INDEX_KING_ATTACK) + OFFSET_KING_ATTACK);
 
                         // Both threat tables contain only knight through queen.
+#ifdef QUARK_NANO
+                        if (type != KING && 1ull << square & pawns_threats)
+                            eval -= (get_data(type + INDEX_THREAT) + OFFSET_THREAT) * SCALE;
+#else
                         if (type != KING) {
-                            // Pawn threats
                             if (1ull << square & pawns_threats)
                                 eval -= (get_data(type + INDEX_THREAT) + OFFSET_THREAT) * SCALE;
-
-#ifndef QUARK_NANO
-                            // Pawn push threats
                             if (1ull << square & pawns_push_threats)
                                 eval -= get_data(type + INDEX_PUSH_THREAT) + OFFSET_PUSH_THREAT;
-#endif
                         }
+#endif
 
                         // Minor behind pawn
                         if (type < ROOK && 256ull << square & pieces[PAWN])
@@ -765,8 +754,8 @@ struct Board {
     null startpos() {
         *this = {};
 
-        for (i32 i = 0; i < 64; i++)
-            board[i] = PIECE_NONE;
+        for (auto& sq : board)
+            sq = PIECE_NONE;
 
         hash ^= KEYS[PIECE_NONE][castled];
 

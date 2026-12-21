@@ -205,20 +205,24 @@ i32 move_promo(i32 move) {
 #define POPCNT popcount
 #define BSWAP byteswap
 
-#ifdef OB
-u8 REDt[64][64];
-u8 CASTLE_MASK[64];
-u64 EVASIONS[64][64];
 struct AttackTable {
-    u64 knight, king, white_pawns, black_pawns;
+    u64 knight, king;
+#ifdef OB
+    u64 white_pawns, black_pawns;
+#endif
     u64 bishop_mask, rook_mask;
     u64 *bishop, *rook;
 };
-alignas(64) AttackTable ATTACKS[64];
-#if defined(__BMI2__)
-// Sum of 2^popcount(mask) over the 64 bishop and rook squares.
+AttackTable ATTACKS[64];
+#ifdef QUARK_NANO
+u64 SLIDERS[1 << 17];
+#else
 u64 SLIDERS[5248 + 102400];
 #endif
+u8 CASTLE_MASK[64];
+#ifdef OB
+u8 REDt[64][64];
+u64 EVASIONS[64][64];
 #endif
 
 u64 BEST_MOVE,
@@ -226,7 +230,9 @@ u64 BEST_MOVE,
     TIME_START,
     TIME_SOFT,
     TIME_LIMIT,
+#ifdef OB
     DIAG[2][64],
+#endif
     KEYS[13][65],
 #ifdef OB
     VISITED[STACK_SIZE];
@@ -247,7 +253,7 @@ u64 west(u64 bitboard) {
 }
 
 u64 east(u64 bitboard) {
-    return bitboard << 1 & ~0x101010101010101;
+    return bitboard << 1 & ~(~0ull/255);
 }
 
 u64 nw(u64 bitboard) {
@@ -269,19 +275,17 @@ u64 se(u64 bitboard) {
 u64 ray(u64 mask, u64 occupied, auto func) {
     mask = func(mask);
 
-    mask |= func(mask & ~occupied);
-    mask |= func(mask & ~occupied);
-    mask |= func(mask & ~occupied);
-    mask |= func(mask & ~occupied);
-    mask |= func(mask & ~occupied);
-    mask |= func(mask & ~occupied);
+    for (i32 i = 0; i < 6; i++)
+        mask |= func(mask & ~occupied);
 
     return mask;
 }
 
+#ifdef OB
 u64 hyperbola(u64 mask, u64 occupied, u64 line) {
     return line & ((occupied & line) - mask ^ BSWAP(BSWAP(occupied & line) - BSWAP(mask)));
 }
+#endif
 
 // Get non-pawn attack mask
 u64 attack(u64 mask, u64 occupied, i32 type) {
@@ -289,14 +293,11 @@ u64 attack(u64 mask, u64 occupied, i32 type) {
     if (type == KNIGHT) return ATTACKS[LSB(mask)].knight;
     if (type == KING) return ATTACKS[LSB(mask)].king;
 #else
-    // Knight
-    if (type < BISHOP)
-        return north(nw(mask) | ne(mask)) | south(sw(mask) | se(mask)) | east(ne(mask) | se(mask)) | west(nw(mask) | sw(mask));
-
-    // King
-    if (type > QUEEN)
-        return north(mask) | south(mask) | east(mask) | west(mask) | nw(mask) | ne(mask) | sw(mask) | se(mask);
-    
+    if (type == KNIGHT) return ATTACKS[LSB(mask)].knight;
+    if (type == KING) return ATTACKS[LSB(mask)].king;
+    auto& t = ATTACKS[LSB(mask)];
+    return (type != ROOK) * t.bishop[__builtin_ia32_pext_di(occupied, t.bishop_mask)] |
+        (type != BISHOP) * t.rook[__builtin_ia32_pext_di(occupied, t.rook_mask)];
 #endif
     // Slider
 #ifdef OB
@@ -311,9 +312,11 @@ u64 attack(u64 mask, u64 occupied, i32 type) {
 #endif
 #endif
 
+#ifdef OB
     return
         (type != ROOK) * (hyperbola(mask, occupied, DIAG[0][LSB(mask)]) | hyperbola(mask, occupied, DIAG[1][LSB(mask)])) |
         (type > BISHOP) * (ray(mask, occupied, north) | ray(mask, occupied, south) | ray(mask, occupied, east) | ray(mask, occupied, west));
+#endif
 }
 
 // Shared states
