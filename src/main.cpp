@@ -147,7 +147,7 @@ i32 main() {
 
     for (i32 d = 2; d < 64; d++)
         for (i32 l = 1; l < 64; l++)
-            REDt[d][l] = log(d) * log(l + 1) * .43 + .83;
+            REDt[d][l] = log(d) * log(l + 1) * LMR_FACTOR + LMR_BASE;
 #endif
 
 #ifdef OB
@@ -243,6 +243,9 @@ i32 main() {
 #ifdef QUARK_NNUE
     static Thread engine;
 #endif
+#ifdef QUARK_NANO
+    static Thread engine;
+#endif
     string token;
     cin >> token;
     cout << "uciok\n";
@@ -259,6 +262,10 @@ i32 main() {
             engine = {};
             memset(TTABLE, 0, 8ull << TT_BITS);
         }
+#endif
+#ifdef QUARK_NANO
+        else if (token[0] == 'u')
+            engine = {};
 #endif
         // Uci position
         else if (token[0] == 'p') {
@@ -297,7 +304,11 @@ i32 main() {
             TIME_LIMIT = TIME_START + TIME_LIMIT / 2;
 
             // Mini always runs one search and waits for it to finish.
+#ifdef QUARK_NANO
+            engine.start();
+#else
             Thread{}.start(0);
+#endif
 #endif
         }
         // Uci quit
@@ -305,6 +316,8 @@ i32 main() {
             break;
     }
 
+#ifndef QUARK_NANO
     free(TTABLE);
+#endif
 #endif
 };

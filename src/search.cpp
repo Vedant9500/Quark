@@ -113,7 +113,13 @@ struct Thread {
         if (ply)
             for (i32 i = 4; i <= index && i <= board.halfmove; i += 2)
 #endif
+#ifdef QUARK_NANO
+                // A cycle in our search line can be repeated. Before the
+                // root we need two earlier occurrences in the game.
+                if (visited[index - i] == board.hash && (i <= ply || ++matches == 2))
+#else
                 if (visited[index - i] == board.hash && ++matches == 2)
+#endif
                     return DRAW;
 
         // Fifty-move rule
@@ -292,7 +298,7 @@ struct Thread {
 #else
             if (ply && best > -WIN && is_quiet &&
 #endif
-                (quiet_count > ((1 + depth * depth) >> !is_improving) ||
+                (quiet_count > ((QUIET_BASE + depth * depth) >> !is_improving) ||
                  (depth < 10 && !board.checkers && stack_eval[ply] + 76 * depth + move_scores[i] / 27 + 89 < alpha))) {
 #ifdef OB_FULL
                 picker.skip_quiets();
@@ -365,13 +371,13 @@ struct Thread {
             score = beta;
 
             // Late move reduction
-            if (depth > 2 && legals) {
+            if (depth > LMR_MIN_DEPTH && legals) {
                 i32 reduction =
                     // Base reduction
 #ifdef OB
                     REDt[min(depth, 63)][min(legals, 63)] -
 #else
-                    log(depth) * log(legals + 1) * .43 + .83 -
+                    log(depth) * log(legals + 1) * LMR_FACTOR + LMR_BASE -
 #endif
                     // PV
                     is_pv - 
@@ -516,9 +522,13 @@ struct Thread {
     }
 
 #ifdef OB_MINI
-    null start(i32 ID, i32 MAX_DEPTH = 256, i32 BENCH = FALSE) {
+    null start(i32 ID = 0, i32 MAX_DEPTH = 256, i32 BENCH = FALSE) {
+#else
+#ifdef QUARK_NANO
+    null start() {
 #else
     null start(i32 ID) {
+#endif
         #define MAX_DEPTH 256
 #endif
 #ifdef OB
@@ -536,6 +546,12 @@ struct Thread {
         memset(nodes_table, 0, sizeof(nodes_table));
         i32 completed_move = 0;
 #endif
+#ifdef QUARK_NANO
+        // Only histories carry over between searches. The clock and root
+        // effort calculation use the nodes from this move alone.
+        nodes = 0;
+        for (auto& visits : nodes_table) visits = 0;
+#endif
         i32 score = 0;
         Board board = BOARD;
 #ifdef OB_NNUE
@@ -550,7 +566,7 @@ struct Thread {
         // Iterative deepening
         for (i32 depth = 1; depth < MAX_DEPTH; depth++) {
             // Aspiration window
-            i32 delta = 9,
+            i32 delta = ASPIRATION,
                 alpha = score - delta,
                 beta = score + delta,
                 reduction = 0;
@@ -576,7 +592,11 @@ struct Thread {
                 // Scale delta
 #ifdef OB_CORE
                 delta += delta / 3 + 4;
-#else
+#endif
+#ifdef QUARK_NANO
+                delta += delta / 2;
+#endif
+#ifdef OB_TCEC
                 board.trend = clamp(board.stm ? -score : score, -81, 81);
 #endif
             }
@@ -615,11 +635,16 @@ struct Thread {
             cout << "info depth " << depth << " score cp " << score << " pv ",
                 cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(" nbrq"[move_promo(BEST_MOVE)]) << endl;
             if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
+#ifdef QUARK_NANO
+                break;
+#else
                 STOP++;
 #endif
-
+#endif
+#ifndef QUARK_NANO
             if (STOP)
                 break;
+#endif
         }
 
 #ifdef OB

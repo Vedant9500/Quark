@@ -10,7 +10,9 @@ struct Board {
         hash_corrhist[3],
         colors[2],
         pieces[6];
+#ifndef QUARK_NANO
     i32 trend;
+#endif
     u8 stm,
         castled,
         halfmove,
@@ -262,6 +264,10 @@ struct Board {
 
 #ifdef OB
         __builtin_prefetch(tt_cluster(hash));
+#else
+#ifdef QUARK_NANO
+        __builtin_prefetch(TTABLE + (hash >> TT_SHIFT));
+#endif
 #endif
 
         // Update side to move
@@ -466,8 +472,13 @@ struct Board {
 #ifdef QUARK_NNUE
         return nnue::evaluate(acc, stm);
 #else
+#ifdef QUARK_NANO
+        i32 eval = 0;
+        i32 phases[2] {};
+#else
         i32 eval = trend / 2 + (trend / 4 << 16),
             phases[2] {};
+#endif
 
 #ifdef OB
         const auto& pawns = pawn_structure();
@@ -484,9 +495,13 @@ struct Board {
             u64 pawns_us = pieces[PAWN] & colors[color],
                 pawns_them = pieces[PAWN] & colors[!color],
                 pawns_attacks = ne(pawns_us) | nw(pawns_us),
+#ifdef QUARK_NANO
+                pawns_threats = se(pawns_them) | sw(pawns_them);
+#else
                 pawns_threats = se(pawns_them) | sw(pawns_them),
                 pawns_them_push = south(pawns_them) & ~(colors[WHITE] | colors[BLACK]),
                 pawns_push_threats = se(pawns_them_push) | sw(pawns_them_push);
+#endif
 
             i32 king_us = LSB(pieces[KING] & colors[color]),
                 king_them = LSB(pieces[KING] & colors[!color]);
@@ -536,8 +551,12 @@ struct Board {
                         OFFSET_PST
                     ) * SCALE;
                     if (!type) {
-                        // Pawn phalanx
+                        // The loop already guarantees a friendly pawn on square.
+#ifdef QUARK_NANO
+                        if (west(pawns_us) & 1ull << square)
+#else
                         if (west(pawns_us) & pawns_us & 1ull << square)
+#endif
                             eval += (get_data(square / 8 + INDEX_PHALANX) + OFFSET_PHALANX) * SCALE;
 
                         // Passed pawn (ahead only, excluding own square)
@@ -565,6 +584,10 @@ struct Board {
 #ifdef OB_FULL
                         controlled |= mobility;
 #endif
+#ifdef QUARK_NANO
+                        // Each attacker counts once per enemy non-pawn it attacks.
+                        eval += POPCNT(mobility & colors[!color] & ~pieces[PAWN]) * S(22, 8);
+#endif
                         // Open file
                         if (!(0x101010101010101u << square % 8 & pieces[PAWN]))
                             eval += (type > QUEEN) * KING_OPEN + (type == ROOK) * ROOK_OPEN;
@@ -586,9 +609,11 @@ struct Board {
                             if (1ull << square & pawns_threats)
                                 eval -= (get_data(type + INDEX_THREAT) + OFFSET_THREAT) * SCALE;
 
+#ifndef QUARK_NANO
                             // Pawn push threats
                             if (1ull << square & pawns_push_threats)
                                 eval -= get_data(type + INDEX_PUSH_THREAT) + OFFSET_PUSH_THREAT;
+#endif
                         }
 
                         // Minor behind pawn

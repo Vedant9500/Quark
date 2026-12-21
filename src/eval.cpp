@@ -38,11 +38,19 @@ i32 PHASE[] { 0, 1, 1, 2, 4, 0 },
 #define INDEX_KING_PASSER_US 125
 #define INDEX_KING_PASSER_THEM 133
 
+#ifdef QUARK_NANO
+#define OFFSET_MOBILITY S(-6, -4)
+#else
 #define OFFSET_MOBILITY S(-8, -4)
+#endif
 #define OFFSET_PHALANX S(1, 1)
 #define OFFSET_THREAT S(9, -6)
 #define OFFSET_PUSH_THREAT S(19, -10)
+#ifdef QUARK_NANO
+#define OFFSET_KING_ATTACK S(23, -24)
+#else
 #define OFFSET_KING_ATTACK S(7, -26)
+#endif
 #define OFFSET_PST S(-24, -17)
 #define OFFSET_PASSER S(-29, -28)
 

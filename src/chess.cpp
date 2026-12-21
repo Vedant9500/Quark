@@ -12,11 +12,14 @@ using HTable = i16[12][64];
 #define OB
 #define OB_MINI
 
-// Search and evaluation changes that would alter mini's reference tree.
+// The minifier selects QUARK_NANO for both nano targets. Use the same
+// search and evaluation in the unminified parity build.
 #ifdef OB
 #ifndef CHECK_MINI
 #define OB_FULL
 #define OB_CORE
+#else
+#define QUARK_NANO 1
 #endif
 #endif
 
@@ -152,6 +155,21 @@ using HTable = i16[12][64];
     #define TT_BITS 20
     #define TT_SHIFT 44
     #define THREADS 1
+#endif
+
+// Keep the reference reduction table and the inlined formula in sync.
+#ifdef QUARK_NANO
+#define LMR_FACTOR .51
+#define LMR_BASE .79
+#define LMR_MIN_DEPTH 1
+#define QUIET_BASE 3
+#define ASPIRATION 14
+#else
+#define LMR_FACTOR .43
+#define LMR_BASE .83
+#define LMR_MIN_DEPTH 2
+#define QUIET_BASE 1
+#define ASPIRATION 9
 #endif
 
 // Time
@@ -310,7 +328,11 @@ struct TTEntry {
 #include "tt.h"
 atomic<i32> STOP;
 #else
+#ifdef QUARK_NANO
+} TTABLE[1 << TT_BITS];
+#else
 } *TTABLE = (TTEntry*)calloc(1ull << TT_BITS, 8);
+#endif
 i32 STOP;
 #endif
 

@@ -345,13 +345,14 @@ inline bool is_function(const std::vector<std::string>& tokens, size_t index)
 };
 
 // Get name
-inline std::string get_name(size_t index)
+inline std::string get_name(size_t index, bool nano)
 {
-    // Identifier order affects LZMA contexts. This permutation was selected
-    // by comparing compressed mini builds after swapping pairs of letters.
-    static constexpr std::string_view alphabet =
+    // The two source streams compress best with different identifier orders.
+    // Select each alphabet by swapping letters and measuring the LZMA output.
+    const std::string_view alphabet = nano ?
+        "etcPrufmipdWglaqnyxzXUFZwhVbsMHTGjK_CQovkERNILAJYSODB0123456789" :
         "etrcouanpiqW_YfyZbRlzxVHmsSdkUDCBwKMXFEjJgTIOvNLQPAhG0123456789";
-    constexpr auto letters = alphabet.size() - 10;
+    const auto letters = alphabet.size() - 10;
 
     // Init all 1 letter, 2 letters names
     if (index < letters) return {alphabet[index]};
@@ -360,7 +361,7 @@ inline std::string get_name(size_t index)
 };
 
 // Unifiy all the source code files into one
-inline std::string get_unified(bool nnue)
+inline std::string get_unified(bool nnue, bool nano)
 {
     std::string result;
     
@@ -385,6 +386,17 @@ inline std::string get_unified(bool nnue)
         int depth = 0;
         bool skip = false;
         while (std::getline(file, line)) {
+            // Nested nano choices in an excluded branch must stay excluded.
+            if (!skip && (line.starts_with("#ifdef QUARK_NANO") || line.starts_with("#ifndef QUARK_NANO"))) {
+                depth = 1;
+                skip = nano == line.starts_with("#ifndef");
+                continue;
+            }
+            if (line.starts_with("#ifdef OB_TCEC")) {
+                depth = 1;
+                skip = nano || nnue;
+                continue;
+            }
             if (line.starts_with("#ifdef QUARK_NNUE") || line.starts_with("#ifndef QUARK_NNUE") ||
                 line.starts_with("#ifdef OB_CORE") || line.starts_with("#ifndef OB_NNUE")) {
                 depth = 1;
@@ -1355,7 +1367,7 @@ size_t get_replace_ir(ScopeIR& scope_id, std::vector<NameID> globals, std::vecto
     return end;
 };
 
-inline std::vector<std::string> get_renamed(std::vector<std::string> tokens)
+inline std::vector<std::string> get_renamed(std::vector<std::string> tokens, bool nano)
 {
     std::vector<Name> names;
 
@@ -1429,7 +1441,7 @@ inline std::vector<std::string> get_renamed(std::vector<std::string> tokens)
         // Replace name
         for (size_t i = 0; i < names.size(); ++i) {
             if (names[i].name == token) {
-                token = get_name(i);
+                token = get_name(i, nano);
                 break;
             }
         }

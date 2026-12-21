@@ -42,7 +42,8 @@ int main(int argc, char *argv[])
 
     // Unify all source code files
     bool is_nnue = argc > 1 && std::string(argv[1]) == "nnue";
-    auto str = get_unified(is_nnue);
+    bool nano = !is_nnue && !is_tcec;
+    auto str = get_unified(is_nnue, nano);
 
     // Remove OpenBench codes
     str = get_removed_ob(str, is_bench);
@@ -91,7 +92,7 @@ int main(int argc, char *argv[])
     auto end = get_replace_ir(scope_id, {}, scope_id.children, tokens, 0);
 
     // Rename
-    tokens = get_renamed(tokens);
+    tokens = get_renamed(tokens, nano);
 
     // Remove redundant math stuffs
     tokens = get_removed_redundant_math(tokens);
