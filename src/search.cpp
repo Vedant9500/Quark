@@ -164,7 +164,7 @@ struct Thread {
         // Check guard
         if (!board.checkers) {
 #ifdef OB_NNUE
-            const i32 static_eval = net.search_eval(ply, board);
+            const i32 static_eval = net.search_eval(ply, board, alpha, beta, depth);
 #endif
 #ifdef OB
             eval = stack_eval[ply] = static_eval +

@@ -2,6 +2,10 @@
 
 #include "mini_eval.h"
 
+#ifndef LAZY_MARGIN
+#define LAZY_MARGIN 250
+#endif
+
 namespace nnue {
 
 // The network is immutable during play. Each worker owns a stack, independent
@@ -79,12 +83,21 @@ struct SearchStack {
         return evaluate(get(ply), side);
     }
 
-    int search_eval(int ply, const Board& board) {
+    int search_eval(int ply, const Board& board, int alpha, int beta, int depth) {
 #ifdef NNUE_ONLY
         return score(ply, board.stm);
 #else
+        int nnue = score(ply, board.stm);
+#ifdef QS_CHEAP
+        // Qsearch runs on pure NNUE; main search keeps the full blend.
+        if (!depth) return nnue;
+#endif
+#ifdef LAZY_HCE
+        // Skip the expensive HCE terms when NNUE alone decides the window.
+        if (nnue <= alpha - LAZY_MARGIN || nnue >= beta + LAZY_MARGIN) return nnue;
+#endif
         // Combine the two raw scores before applying correction history once.
-        return (board.eval() + score(ply, board.stm)) / 2;
+        return (board.eval() + nnue) / 2;
 #endif
     }
 };

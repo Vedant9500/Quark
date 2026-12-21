@@ -3,6 +3,78 @@
 These experiments measure search speed and playing strength while keeping
 the mini executable within 4,096 bytes. Phases 1–7 ran on December 19, 2026.
 
+## Phase 10 · CCRL rating estimate, December 20, 2026
+
+These are anchored estimates, not CCRL ratings. CCRL ratings come from
+BayesElo over the testers' own pool at the list conditions (40/15 or Blitz
+2+1 scaled to an i7-4770K, 128/256 MB hash, book to 12 moves, EGTB, ponder
+off). Here Quark played Stockfish 19, whose published CCRL ratings serve as
+the anchor: 3628 ±10 at 1 CPU and 3649 ±15 at 4 CPU on the 40/15 list
+(computed December 18, 2026), and 3792 ±9 at 1 CPU and 3805 ±21 at 8 CPU on
+the Blitz list (computed December 12, 2026). The estimate adds the measured
+logistic Elo gap to the anchor rating.
+
+Matches ran on the Ryzen 7 7840HS with fastchess alpha 1.8.3, the 99-line
+fastchess `openings.epd` suite in both colors, 64 MiB hash per engine, draw
+adjudication at move 40 (10 moves within 10 cp) and resignation after 6
+moves above 1000 cp, and no tablebases. Single-thread games used eight
+concurrent games pinned to one logical CPU per physical core.
+
+### Single thread
+
+| Match | TC | W/D/L | Score | Elo vs SF19 |
+|---|---|---:|---:|---:|
+| Quark 1T vs SF19 1T | 2+0.02, 40g | 0/5/35 | 6.25% | −470 ±181 |
+| Quark 1T vs SF19 1T | 20+0.2, 100g | 0/27/73 | 13.50% | −323 ±52 |
+| Quark 1T vs SF19 1T | 60+0.6, 60g | 0/16/44 | 13.33% | −325 ±69 |
+
+The gap at 20+0.2 and 60+0.6 agree, while the bullet-clock gap is much
+larger, so the estimate uses the two longer clocks: 21.5 points in 160 games
+(13.44%) is −324 Elo against SF19. Quark drew 43 of those games but won none.
+Adding the gap to the anchors gives **≈3304 on the CCRL 40/15 scale**
+(3628 − 324) and **≈3468 on the CCRL Blitz scale** (3792 − 324), with roughly
+±50 Elo of statistical and time-control-transfer uncertainty.
+
+A Stockfish `UCI_Elo` ladder was tried first and discarded as an anchor. At
+2+0.02 Quark scored 98.8% against Elo 2600, 80.0% against 2800, 51.2% against
+3000 and 37.5% against 3190 (40 games each), but at 20+0.2 it scored 64.5%
+against Elo 3000 (47/35/18 in 100 games, +104). That pairing puts the limited
+engine 427 Elo below full SF19 at this clock, not the ~792 implied by its
+label against SF19's Blitz rating. Its move is picked at a fixed search
+depth, so at short clocks the search barely passes that depth and the label
+compresses. The ladder is only calibrated near its 120+1 reference clock.
+
+### Multithreaded (8 threads)
+
+| Match | TC | W/D/L | Score | Elo |
+|---|---|---:|---:|---:|
+| Quark 8T vs Quark 1T | 10+0.1, 60g | 35/22/3 | 76.67% | +207 ±65 |
+| Quark 8T vs SF19 8T | 10+0.1, 40g | 0/8/32 | 10.00% | −382 ±115 |
+
+At equal thread counts the direct anchor gives **≈3423 on the CCRL Blitz
+8-CPU scale** (3805 − 382), or ≈3267 against the 40/15 4-CPU anchor. The
+same-binary gain (+207) instead implies ≈3512 (40/15) or ≈3675 (Blitz)
+against a 1-thread pool. The two routes differ because they imply Stockfish
+gains about +265 Elo from 8 threads at 10+0.1 — far more than the +13 (Blitz,
+1→8 CPU) and +21 (40/15, 1→4 CPU) premiums in CCRL's own lists, where longer
+clocks and pool composition compress the thread premium. The direct
+equal-thread match is the more defensible multithreaded figure, but with
+only 40 games its uncertainty is about ±120 Elo. In short, Quark's parallel
+search gains real strength (+207 over itself at 1T), yet at equal resources
+it remains roughly 380 Elo below Stockfish 19, much as at 1 thread.
+
+To repeat the single-thread anchor at the middle clock:
+
+```sh
+taskset -c 0,2,4,6,8,10,12,14 fastchess -engine cmd=./quark name=Quark \
+  option.Threads=1 option.Hash=64 -engine cmd=~/sf-src/src/stockfish \
+  name=SF19 option.Threads=1 option.Hash=64 -each tc=20+0.2 -rounds 50 \
+  -repeat -openings file=~/fastchess-src/app/tests/data/openings.epd \
+  format=epd order=sequential -concurrency 8 \
+  -draw movenumber=40 movecount=10 score=10 \
+  -resign movecount=6 score=1000 -pgnout file=st-full-20.pgn -recover
+```
+
 ## Phase 9 · Evaluation, move ordering and extensions, December 20, 2026
 
 The baseline is the phase 8 build with worker voting. The full engine now
