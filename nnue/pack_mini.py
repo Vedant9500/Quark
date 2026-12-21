@@ -18,33 +18,102 @@ def engine_source() -> bytes:
     return subprocess.check_output(["./mini", "nnue"], cwd=ROOT)
 
 
-def check_meta(net: bytes, meta: str) -> tuple[int, int]:
+def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
     raw = lzma.decompress(net, format=lzma.FORMAT_ALONE)
-    h, inputs, enc, flags, qa, shift, out_shift = struct.unpack_from("<HHBBHBB", raw)
+    h, inputs, enc, flags, qa, shift, out_shift, reserved = struct.unpack_from("<HHBBHBBH", raw)
+    has_l1 = bool(flags & 4)
+    l1 = (reserved & 255) if has_l1 else 0
+    buckets = (reserved >> 8) if has_l1 else 1
     expected = {
-        "HIDDEN": h, "INPUTS": inputs, "HALF_INPUT": flags >> 1, "HYBRID": flags & 1,
+        "HIDDEN": h, "INPUTS": inputs, "HALF_INPUT": (flags >> 1) & 1, "HYBRID": flags & 1,
+        "L1": l1, "BUCKETS": buckets,
         "ENC": enc, "QA": qa, "S_SHIFT": shift, "OUT_SHIFT": out_shift,
         "NET_RAW_BYTES": len(raw), "NET_XZ_BYTES": len(net),
     }
     actual = dict(re.findall(r"^#define NNUE_(\w+) (\d+)$", meta, re.MULTILINE))
-    if not h or any(actual.get(k) != str(v) for k, v in expected.items()):
+    if not h or any(k in actual and actual[k] != str(v) for k, v in expected.items()):
         raise ValueError("mini_meta.h does not match mini_net.bin")
-    return h, shift
+    if any(k not in actual for k in ("HIDDEN", "INPUTS", "HALF_INPUT", "HYBRID", "ENC", "QA", "S_SHIFT", "OUT_SHIFT", "NET_RAW_BYTES", "NET_XZ_BYTES")):
+        raise ValueError("mini_meta.h is missing required macros")
+    return h, shift, enc, l1, buckets
+
+
+def strip_inactive_blocks(runtime: str, enc: int, l1: int) -> str:
+    """Drop inactive `#if !defined(NNUE_ENC|NNUE_L1) ...` and `#ifdef/#ifndef` blocks."""
+    defined = {"NNUE_HIDDEN", "NNUE_S_SHIFT", "NNUE_ENC", "NNUE_L1", "NNUE_BUCKETS"}
+    lines = runtime.splitlines()
+    out: list[str] = []
+    # Stack entries: (active_branch, parent_active, passthrough)
+    stack: list[tuple[bool, bool, bool]] = []
+    def cur_active() -> bool:
+        return stack[-1][0] if stack else True
+    for line in lines:
+        s = line.strip()
+        if s.startswith("#if !defined(NNUE_ENC)") or s.startswith("#if !defined(NNUE_L1)"):
+            parent = cur_active()
+            if "||" in s:
+                expr = s.split("||", 1)[1].strip()
+                expr = expr.replace("NNUE_ENC", str(enc)).replace("NNUE_L1", str(l1))
+                expr = expr.replace("||", " or ").replace("&&", " and ")
+                keep = bool(eval(expr, {"__builtins__": {}}, {}))
+            else:
+                keep = False
+            stack.append((parent and keep, parent, False))
+            continue
+        if s.startswith("#ifdef ") and s.split()[1] in defined:
+            parent = cur_active()
+            stack.append((parent, parent, False))
+            continue
+        if s.startswith("#ifndef ") and s.split()[1] in defined:
+            parent = cur_active()
+            stack.append((False, parent, False))
+            continue
+        if s.startswith("#if"):
+            parent = cur_active()
+            stack.append((parent, parent, True))
+            if parent:
+                out.append(line)
+            continue
+        if s == "#else" and stack:
+            active, parent, passthrough = stack.pop()
+            if passthrough:
+                stack.append((parent, parent, True))
+                if parent:
+                    out.append(line)
+            else:
+                stack.append((parent and not active, parent, False))
+            continue
+        if s == "#endif" and stack:
+            _, parent, passthrough = stack.pop()
+            if passthrough and parent:
+                out.append(line)
+            continue
+        if cur_active():
+            out.append(line)
+    return "\n".join(out)
 
 
 def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple[bytes, int, int]:
-    hidden, shift = check_meta(net, meta)
+    hidden, shift, enc, l1, buckets = check_meta(net, meta)
     if not custom:
         if b"nnue::evaluate(" not in source or b"nnue::load_file(" not in source:
             raise ValueError("Expected the NNUE minifier target")
         runtime = (ROOT / "nnue/mini_eval.h").read_text()
+        runtime = strip_inactive_blocks(runtime, enc, l1)
         runtime = re.sub(r"//.*|#pragma once", "", runtime)
         runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
-        source = f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n{runtime}\n".encode() + source
-    src = subprocess.run(
-        ["xz", "--format=lzma", "--lzma1=preset=9e,lc=2,lp=0,pb=0"],
-        input=source, capture_output=True, check=True,
-    ).stdout
+        defs = (
+            f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n"
+            f"#define NNUE_ENC {enc}\n#define NNUE_L1 {l1}\n#define NNUE_BUCKETS {buckets}\n"
+        )
+        source = defs.encode() + runtime.encode() + b"\n" + source
+    src = min(
+        (subprocess.run(
+            ["xz", "--format=lzma", f"--lzma1=preset=9e,lc={lc},lp=0,pb={pb}"],
+            input=source, capture_output=True, check=True,
+        ).stdout for lc in (2, 3) for pb in (0, 1)),
+        key=len,
+    )
     # Count both streams from EOF so launcher edits cannot invalidate offsets.
     header = (
         '#!/bin/sh\n'

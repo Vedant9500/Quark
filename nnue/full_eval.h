@@ -44,6 +44,7 @@ struct SearchStack {
         const int captured_sq = piece < WHITE_KNIGHT && to == parent.enpassant ? to ^ 8 : to;
         const int victim = parent.board[captured_sq];
         dst.base_white = src.base_white;
+        dst.pc = int8_t(src.pc - (victim < PIECE_NONE));
         for (int side = 0; side < 2; ++side) {
             auto feature = [side](int p, int sq) { return feat_idx(p & 1, p / 2, sq, side); };
             const int removed = feature(piece, from);

@@ -60,10 +60,18 @@ class NNUEConfig:
     per_neuron_scale: bool = True  # per-neuron scale s_j (critical for ternary!)
     out_scale_cp: float = 400.0    # multiplier converting unit output to centipawns
     ternary_thresh: float = 1.0    # scale factor on absmean (>1 increases zero sparsity)
+    l1: int = 0                    # optional hidden L1 layer (2H -> L1 -> out_buckets), int4 weights
+    out_buckets: int = 1           # material/piece-count output buckets (used when l1 > 0)
 
     def __post_init__(self):
         if not 1 <= self.hidden <= 65535:
             raise ValueError("hidden must fit a positive uint16")
+        if not 0 <= self.l1 <= 255:
+            raise ValueError("l1 must fit uint8")
+        if not 1 <= self.out_buckets <= 16:
+            raise ValueError("out_buckets must be in [1, 16]")
+        if self.l1 == 0 and self.out_buckets != 1:
+            raise ValueError("out_buckets > 1 requires l1 > 0")
         if not all(math.isfinite(x) and x > 0 for x in (self.out_scale_cp, self.ternary_thresh)):
             raise ValueError("out_scale_cp and ternary_thresh must be positive and finite")
 
@@ -89,9 +97,19 @@ class TinyNNUE(nn.Module):
         nn.init.normal_(self.ft_weight, mean=0.0, std=0.05 if cfg.quant == "ternary" else 1.0 / math.sqrt(32 * 2))
         self.ft_bias = nn.Parameter(torch.zeros(h))
 
-        self.out_weight = nn.Parameter(torch.empty(2 * h))
-        nn.init.normal_(self.out_weight, mean=0.0, std=1.0 / math.sqrt(2 * h))
-        self.out_bias = nn.Parameter(torch.zeros(1))
+        if cfg.l1 > 0:
+            self.l1_weight = nn.Parameter(torch.empty(2 * h, cfg.l1))
+            nn.init.normal_(self.l1_weight, mean=0.0, std=1.0 / math.sqrt(2 * h))
+            self.l1_bias = nn.Parameter(torch.zeros(cfg.l1))
+            self.out_weight = nn.Parameter(torch.empty(cfg.out_buckets, cfg.l1))
+            nn.init.normal_(self.out_weight, mean=0.0, std=1.0 / math.sqrt(cfg.l1))
+            self.out_bias = nn.Parameter(torch.zeros(cfg.out_buckets))
+        else:
+            self.register_parameter("l1_weight", None)
+            self.register_parameter("l1_bias", None)
+            self.out_weight = nn.Parameter(torch.empty(2 * h))
+            nn.init.normal_(self.out_weight, mean=0.0, std=1.0 / math.sqrt(2 * h))
+            self.out_bias = nn.Parameter(torch.zeros(1))
 
         # Optional symmetric linear base (only STM half: 384 or 192 floats).
         # STM pieces add +base_half[t, sq]; NTM pieces subtract base_half[t, sq].
@@ -136,6 +154,12 @@ class TinyNNUE(nn.Module):
         tbl = torch.cat([self.base_half, zeros, pad], dim=0)
         return (tbl[stm_idx].sum(dim=1) - tbl[ntm_idx].sum(dim=1)) * self.cfg.out_scale_cp
 
+    def quant_l1_weight(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w = self.l1_weight
+        s = (w.abs().amax() / 7.0).clamp(min=1e-4)
+        q = ste_round_clamp(w / s, 7)
+        return q * s, q, s
+
     def forward(self, stm_idx: torch.Tensor, ntm_idx: torch.Tensor) -> torch.Tensor:
         """Return predicted evaluation in centipawns (STM perspective), shape `(B,)`."""
         w_eff, _, _ = self.quant_ft_weight()
@@ -149,7 +173,19 @@ class TinyNNUE(nn.Module):
         a = acc.clamp(0.0, 1.0).square()
         feats = torch.cat(a.chunk(2), dim=1)
 
-        cp = (feats @ self.out_weight + self.out_bias) * self.cfg.out_scale_cp
+        if self.cfg.l1 > 0:
+            l1_eff, _, _ = self.quant_l1_weight()
+            h1 = (feats @ l1_eff + self.l1_bias).clamp(0.0, 1.0).square()
+            if self.cfg.out_buckets > 1:
+                npieces = (stm_idx < self.cfg.num_inputs).sum(dim=1)
+                div = 32 // self.cfg.out_buckets
+                bkt = ((npieces - 2).clamp(0, 30) // div).clamp(0, self.cfg.out_buckets - 1)
+                raw = (h1 * self.out_weight[bkt]).sum(dim=1) + self.out_bias[bkt]
+            else:
+                raw = h1 @ self.out_weight[0] + self.out_bias[0]
+            cp = raw * self.cfg.out_scale_cp
+        else:
+            cp = (feats @ self.out_weight + self.out_bias) * self.cfg.out_scale_cp
         if self.base_half is not None:
             cp = cp + self._base_cp(stm_idx, ntm_idx)
         return cp
@@ -194,17 +230,30 @@ class TinyNNUE(nn.Module):
 
         # Output layer weights: keep int64 sums well below 2^63 while giving high precision.
         w_out_f = self.out_weight.cpu().numpy()
-        b_out_f = float(self.out_bias.cpu().item())
-        # Choose the integer multiplier first, so even an all-zero output
-        # layer with a nonzero bias is representable.
         units = cfg.out_scale_cp * (1 << OUT_SHIFT) / (QA * QA)
         out_mul = max(1, math.ceil(float(np.abs(w_out_f).max()) * units / 4096))
         w_out_scale = out_mul / units
         w_out_q = np.round(w_out_f / w_out_scale).astype(np.int16)
-        b_out_q = round(b_out_f / w_out_scale * (QA * QA))
-        bound = abs(b_out_q) + QA * QA * int(np.abs(w_out_q).sum())
-        if out_mul >= 2**31 or bound * out_mul >= 2**63:
-            raise ValueError("Output layer exceeds fixed-point range")
+
+        if cfg.l1 > 0:
+            _, l1_q_t, l1_s_t = self.quant_l1_weight()
+            l1_w_q = l1_q_t.cpu().numpy().astype(np.int8)
+            l1_s_f = float(l1_s_t.cpu().item())
+            l1_s_q = max(1, min(65535, int(round(l1_s_f * (1 << 16)))))
+            l1_b_f = self.l1_bias.cpu().numpy()
+            l1_b_q = np.clip(np.round(l1_b_f * QA / l1_s_f), -1_000_000_000, 1_000_000_000).astype(np.int32)
+            b_out_f = self.out_bias.cpu().numpy()
+            out_b_q = np.round(b_out_f / w_out_scale * (QA * QA)).astype(np.int64)
+            b_out_q = 0
+            bound = int(np.abs(out_b_q).max()) + QA * QA * int(np.abs(w_out_q).sum(axis=1).max())
+            if out_mul >= 2**31 or bound * out_mul >= 2**63:
+                raise ValueError("Output layer exceeds fixed-point range")
+        else:
+            b_out_f = float(self.out_bias.cpu().item())
+            b_out_q = round(b_out_f / w_out_scale * (QA * QA))
+            bound = abs(b_out_q) + QA * QA * int(np.abs(w_out_q).sum())
+            if out_mul >= 2**31 or bound * out_mul >= 2**63:
+                raise ValueError("Output layer exceeds fixed-point range")
 
         blob: dict[str, np.ndarray | int | float] = {
             "hidden": int(cfg.hidden),
@@ -213,6 +262,8 @@ class TinyNNUE(nn.Module):
             "quant": cfg.quant,
             "qmax": int(max(1, cfg.qmax) if cfg.qmax else 127),
             "hybrid": int(cfg.hybrid),
+            "l1": int(cfg.l1),
+            "out_buckets": int(cfg.out_buckets),
             "QA": QA,
             "s_shift": s_shift,
             "out_shift": OUT_SHIFT,
@@ -223,6 +274,11 @@ class TinyNNUE(nn.Module):
             "b_ft_q": b_ft_q,
             "w_out_q": w_out_q,
         }
+        if cfg.l1 > 0:
+            blob["l1_w_q"] = l1_w_q
+            blob["l1_b_q"] = l1_b_q
+            blob["l1_s_q"] = l1_s_q
+            blob["out_b_q"] = out_b_q.astype(np.int32)
         if self.base_half is not None:
             base_cp = np.round(self.base_half.cpu().numpy() * cfg.out_scale_cp)
             blob["base_half_q"] = np.clip(base_cp, -32767, 32767).astype(np.int16)
@@ -253,11 +309,30 @@ def forward_quantized_np(
     a_stm = np.clip(b_ft + ((acc_stm * s_q + half_s) >> s_shift), 0, qa).astype(np.int64)
     a_ntm = np.clip(b_ft + ((acc_ntm * s_q + half_s) >> s_shift), 0, qa).astype(np.int64)
 
-    acc_out = (
-        b_out
-        + ((a_stm * a_stm) * w_out[:h][None, :]).sum(axis=1, dtype=np.int64)
-        + ((a_ntm * a_ntm) * w_out[h:][None, :]).sum(axis=1, dtype=np.int64)
-    )
+    if int(blob.get("l1", 0)) > 0:
+        l1 = int(blob["l1"])
+        buckets = int(blob["out_buckets"])
+        a1_s = np.minimum((a_stm * a_stm) >> np.int64(8), 255)
+        a1_n = np.minimum((a_ntm * a_ntm) >> np.int64(8), 255)
+        feats = np.concatenate([a1_s, a1_n], axis=1)  # (B, 2H) in [0, 256]
+        l1_w = np.asarray(blob["l1_w_q"], dtype=np.int64)
+        l1_b = np.asarray(blob["l1_b_q"], dtype=np.int64)[None, :]
+        l1_s = np.int64(blob["l1_s_q"])
+        sum1 = l1_b + feats @ l1_w  # (B, L1)
+        h1 = np.clip((sum1 * l1_s + (1 << 15)) >> np.int64(16), 0, qa)
+        h1_sq = h1 * h1
+        w_out_2d = w_out.reshape(buckets, l1)
+        out_b = np.asarray(blob["out_b_q"], dtype=np.int64)
+        npieces = (stm_idx < int(blob["num_inputs"])).sum(axis=1)
+        div = 32 // buckets
+        bkt = np.clip((np.clip(npieces - 2, 0, 30) // div), 0, buckets - 1)
+        acc_out = out_b[bkt] + (h1_sq * w_out_2d[bkt]).sum(axis=1, dtype=np.int64)
+    else:
+        acc_out = (
+            b_out
+            + ((a_stm * a_stm) * w_out[:h][None, :]).sum(axis=1, dtype=np.int64)
+            + ((a_ntm * a_ntm) * w_out[h:][None, :]).sum(axis=1, dtype=np.int64)
+        )
     # Match C++ signed arithmetic right shift via floor division on int64.
     cp = (acc_out * out_mul) >> np.int64(out_shift)
 

@@ -179,6 +179,21 @@ class PipelineTests(unittest.TestCase):
                             net.write_bytes(build_raw_payload(blob, enc))
                             out = subprocess.check_output([exe, net], input=raw[:, :64].tobytes())
                             np.testing.assert_array_equal(np.frombuffer(out, "<i4"), expected)
+        for buckets in (1, 8):
+            cfg = NNUEConfig(hidden=17, quant="int4", l1=12, out_buckets=buckets)
+            model = TinyNNUE(cfg)
+            with torch.no_grad():
+                model.ft_bias.normal_(0.1, 0.1)
+                model.l1_bias.normal_(0.05, 0.1)
+                model.out_bias.normal_(0.0, 0.15)
+            blob = model.export_quantized()
+            s, t, _, _ = decode(raw, False)
+            expected = forward_quantized_np(blob, s.numpy(), t.numpy())
+            for enc in candidate_encodings(blob):
+                with self.subTest(cfg=cfg, encoding=enc):
+                    net.write_bytes(build_raw_payload(blob, enc))
+                    out = subprocess.check_output([exe, net], input=raw[:, :64].tobytes())
+                    np.testing.assert_array_equal(np.frombuffer(out, "<i4"), expected)
 
     def test_launcher(self):
         blob = TinyNNUE(NNUEConfig(hidden=16, hybrid=True)).export_quantized()

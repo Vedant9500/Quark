@@ -86,11 +86,16 @@ def main():
     ap.add_argument("--out", required=True, help="Output checkpoint .pt path (keep large runs on /mnt/games)")
     ap.add_argument("--quant", choices=["fp32", "ternary", "int3", "int4", "int8"], default="ternary")
     ap.add_argument("--hidden", type=int, default=128)
+    ap.add_argument("--l1", type=int, default=0, help="Optional int4 hidden layer size (2H -> L1 -> out_buckets)")
+    ap.add_argument("--out-buckets", type=int, default=1, help="Piece-count output buckets (requires --l1 > 0)")
     ap.add_argument("--half-input", action="store_true", help="File-mirror inputs (384 instead of 768)")
     ap.add_argument("--hybrid", action="store_true", help="Add symmetric material+PST residual base")
     ap.add_argument("--no-per-neuron-scale", action="store_true")
     ap.add_argument("--ternary-thresh", type=float, default=1.0, help=">1.0 increases ternary zero sparsity")
     ap.add_argument("--sparsity-l1", type=float, default=0.0, help="L1 penalty on FT weights for smaller xz")
+    ap.add_argument("--tv-reg", type=float, default=0.0, help="2D spatial total variation penalty on FT weights")
+    ap.add_argument("--mir-reg", type=float, default=0.0, help="Mirror-file symmetry penalty on FT weights")
+    ap.add_argument("--ema", type=float, default=0.0, help="Optional EMA decay (e.g. 0.998) for validation/saving")
     ap.add_argument("--positions", type=int, default=50_000_000)
     ap.add_argument("--batch", type=int, default=16_384)
     ap.add_argument("--lr", type=float, default=3e-3)
@@ -129,6 +134,8 @@ def main():
         per_neuron_scale=not args.no_per_neuron_scale,
         out_scale_cp=args.out_scale_cp,
         ternary_thresh=args.ternary_thresh,
+        l1=args.l1,
+        out_buckets=args.out_buckets,
     )
     model = TinyNNUE(cfg).to(device)
     if args.resume:
@@ -179,6 +186,7 @@ def main():
     loss_acc = torch.zeros((), device=device)
     loss_n = 0
     best_mse = float("inf")
+    ema_sd = None
 
     def validate_and_save():
         nonlocal best_mse, loss_n
@@ -186,7 +194,14 @@ def main():
         if not math.isfinite(mean_loss):
             raise ValueError("Non-finite training loss")
         elapsed = max(1e-3, time.time() - t0)
+        saved_sd = None
+        if ema_sd is not None:
+            saved_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            model.load_state_dict(ema_sd, strict=True)
         metrics = evaluate(model, val_batches, args.wdl_scale)
+        eval_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if saved_sd is not None:
+            model.load_state_dict(saved_sd, strict=True)
         mae = metrics["val_mae_450"]
         mae_text = f"{mae:.1f}cp" if mae is not None else "n/a"
         row = {
@@ -212,7 +227,7 @@ def main():
         if metrics["val_wdl_mse"] < best_mse:
             best_mse = metrics["val_wdl_mse"]
             tmp = out_path.with_suffix(".tmp.pt")
-            torch.save({"cfg": cfg.__dict__, "state_dict": model.state_dict(), "metrics": metrics,
+            torch.save({"cfg": cfg.__dict__, "state_dict": eval_sd, "metrics": metrics,
                         "step": step, "seen": seen, "kept": kept, "args": vars(args)}, tmp)
             tmp.replace(out_path)
 
@@ -240,11 +255,30 @@ def main():
         loss = (p_wdl - t_wdl).square().mean()
         if args.sparsity_l1 > 0.0:
             loss = loss + args.sparsity_l1 * model.ft_weight.abs().mean()
+        if args.tv_reg > 0.0 or args.mir_reg > 0.0:
+            files = 4 if cfg.half_input else 8
+            wt = model.ft_weight.view(2, 6, 8, files, cfg.hidden)
+            if args.tv_reg > 0.0:
+                loss = loss + args.tv_reg * (
+                    (wt[:, :, 1:, :, :] - wt[:, :, :-1, :, :]).abs().mean()
+                    + (wt[:, :, :, 1:, :] - wt[:, :, :, :-1, :]).abs().mean()
+                )
+            if args.mir_reg > 0.0 and not cfg.half_input:
+                loss = loss + args.mir_reg * (wt[:, :, :, :4, :] - wt[:, :, :, 4:, :].flip(3)).abs().mean()
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
         opt.step()
+
+        if args.ema > 0.0:
+            with torch.no_grad():
+                if ema_sd is None:
+                    ema_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                else:
+                    alpha = 1.0 - args.ema
+                    for k, v in model.state_dict().items():
+                        ema_sd[k].lerp_(v.detach(), alpha)
 
         kept += len(v_cp)
         step += 1

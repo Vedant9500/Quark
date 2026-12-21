@@ -34,6 +34,7 @@ ENC_I4_ROW = 4     # 2 signed int4 (+8 offset -> 0..15) per byte
 ENC_I4_COL = 5
 ENC_T2_ROW = 6     # 4 trits (2 bits each, 0..2 -> -1..+1) per byte
 ENC_T2_COL = 7
+ENC_I4_2D_COL = 8  # 2D avg-pred mod16, pawn r1/r8 skipped, col-major nibbles
 
 ENC_NAMES = {
     ENC_I8_ROW: "i8_row",
@@ -44,6 +45,7 @@ ENC_NAMES = {
     ENC_I4_COL: "i4_col",
     ENC_T2_ROW: "t2_row",
     ENC_T2_COL: "t2_col",
+    ENC_I4_2D_COL: "i4_2d_col",
 }
 
 
@@ -80,40 +82,86 @@ def pack_i4(arr: np.ndarray) -> bytes:
     return (v[:, 0] | (v[:, 1] << 4)).astype(np.uint8).tobytes()
 
 
+def pack_i4_2d_col(w: np.ndarray, half_input: bool) -> bytes:
+    """2D avg-predicted mod-16 nibble packing, skipping impossible pawn ranks 1 & 8."""
+    n_in, h = w.shape
+    files = 4 if half_input else 8
+    stride = 8 * files
+    assert n_in == 12 * stride
+    wt = w.astype(np.int16).reshape(2, 6, 8, files, h)
+    out = np.empty(h * (n_in - 4 * files), dtype=np.uint8)
+    k = 0
+    for j in range(h):
+        for c in range(2):
+            for p in range(6):
+                r0, r1 = (1, 7) if p == 0 else (0, 8)
+                for r in range(r0, r1):
+                    for f in range(files):
+                        if r == r0 and f == 0:
+                            pred = 0
+                        elif r == r0:
+                            pred = int(wt[c, p, r, f - 1, j])
+                        elif f == 0:
+                            pred = int(wt[c, p, r - 1, f, j])
+                        else:
+                            pred = (int(wt[c, p, r - 1, f, j]) + int(wt[c, p, r, f - 1, j])) >> 1
+                        val = int(wt[c, p, r, f, j])
+                        if val < -8 or val > 7:
+                            raise ValueError(f"i4_2d_col weight out of [-8, 7]: {val}")
+                        out[k] = (val - pred) & 15
+                        k += 1
+    if len(out) & 1:
+        out = np.concatenate([out, np.zeros(1, dtype=np.uint8)])
+    v = out.reshape(-1, 2)
+    return (v[:, 0] | (v[:, 1] << 4)).astype(np.uint8).tobytes()
+
+
 def build_raw_payload(blob: dict, enc: int) -> bytes:
     h = int(blob["hidden"])
     n_in = int(blob["num_inputs"])
-    flags = (1 if int(blob["hybrid"]) else 0) | (2 if int(blob["half_input"]) else 0)
+    l1 = int(blob.get("l1", 0))
+    buckets = int(blob.get("out_buckets", 1))
+    flags = (1 if int(blob["hybrid"]) else 0) | (2 if int(blob["half_input"]) else 0) | (4 if l1 > 0 else 0)
+    reserved = (l1 | (buckets << 8)) if l1 > 0 else 0
     header = struct.pack(
         "<HHBBHBBHiq",
         h, n_in, enc, flags, int(blob["QA"]),
-        int(blob["s_shift"]), int(blob["out_shift"]), 0,
+        int(blob["s_shift"]), int(blob["out_shift"]), reserved,
         int(blob["out_mul"]), int(blob["b_out_q"]),
     )
-    meta = (
-        blob["s_q"].astype("<u2").tobytes()
-        + blob["b_ft_q"].astype("<i2").tobytes()
-        + blob["w_out_q"].astype("<i2").tobytes()
-    )
+    meta = blob["s_q"].astype("<u2").tobytes() + blob["b_ft_q"].astype("<i2").tobytes()
+    if l1 > 0:
+        meta += (
+            blob["w_out_q"].astype("<i2").tobytes()
+            + blob["out_b_q"].astype("<i4").tobytes()
+            + struct.pack("<H", int(blob["l1_s_q"]))
+            + blob["l1_b_q"].astype("<i4").tobytes()
+            + pack_i4(blob["l1_w_q"].astype(np.int8).ravel())
+        )
+    else:
+        meta += blob["w_out_q"].astype("<i2").tobytes()
     if flags & 1:
         meta += blob["base_half_q"].astype("<i2").tobytes()
 
     w = blob["w_ft_q"].astype(np.int8)  # (n_in, h)
-    if enc in (ENC_I8_COL, ENC_B3_COL, ENC_I4_COL, ENC_T2_COL):
-        flat = np.ascontiguousarray(w.T).reshape(-1)
+    if enc == ENC_I4_2D_COL:
+        wbytes = pack_i4_2d_col(w, bool(flags & 2))
     else:
-        flat = np.ascontiguousarray(w).reshape(-1)
+        if enc in (ENC_I8_COL, ENC_B3_COL, ENC_I4_COL, ENC_T2_COL):
+            flat = np.ascontiguousarray(w.T).reshape(-1)
+        else:
+            flat = np.ascontiguousarray(w).reshape(-1)
 
-    if enc in (ENC_I8_ROW, ENC_I8_COL):
-        wbytes = flat.tobytes()
-    elif enc in (ENC_B3_ROW, ENC_B3_COL):
-        wbytes = pack_base3(flat)
-    elif enc in (ENC_T2_ROW, ENC_T2_COL):
-        wbytes = pack_t2(flat)
-    elif enc in (ENC_I4_ROW, ENC_I4_COL):
-        wbytes = pack_i4(flat)
-    else:
-        raise ValueError(enc)
+        if enc in (ENC_I8_ROW, ENC_I8_COL):
+            wbytes = flat.tobytes()
+        elif enc in (ENC_B3_ROW, ENC_B3_COL):
+            wbytes = pack_base3(flat)
+        elif enc in (ENC_T2_ROW, ENC_T2_COL):
+            wbytes = pack_t2(flat)
+        elif enc in (ENC_I4_ROW, ENC_I4_COL):
+            wbytes = pack_i4(flat)
+        else:
+            raise ValueError(enc)
     return header + meta + wbytes
 
 
@@ -130,7 +178,7 @@ def candidate_encodings(blob: dict) -> list[int]:
     if q == "ternary":
         return [ENC_I8_ROW, ENC_I8_COL, ENC_B3_ROW, ENC_B3_COL, ENC_T2_ROW, ENC_T2_COL]
     if q in ("int3", "int4"):
-        return [ENC_I8_ROW, ENC_I8_COL, ENC_I4_ROW, ENC_I4_COL]
+        return [ENC_I8_ROW, ENC_I8_COL, ENC_I4_ROW, ENC_I4_COL, ENC_I4_2D_COL]
     return [ENC_I8_ROW, ENC_I8_COL]
 
 
@@ -164,12 +212,16 @@ def write_meta_header(path: Path, blob: dict, enc: int, xz_size: int, raw_size: 
     n_in = int(blob["num_inputs"])
     half = int(blob["half_input"])
     hybrid = int(blob["hybrid"])
+    l1 = int(blob.get("l1", 0))
+    buckets = int(blob.get("out_buckets", 1))
     text = f"""// Auto-generated by nnue/export.py — do not edit by hand.
 #pragma once
 #define NNUE_HIDDEN {h}
 #define NNUE_INPUTS {n_in}
 #define NNUE_HALF_INPUT {half}
 #define NNUE_HYBRID {hybrid}
+#define NNUE_L1 {l1}
+#define NNUE_BUCKETS {buckets}
 #define NNUE_ENC {enc}
 #define NNUE_QA {int(blob["QA"])}
 #define NNUE_S_SHIFT {int(blob["s_shift"])}
