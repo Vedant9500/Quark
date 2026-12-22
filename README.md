@@ -61,10 +61,17 @@ insufficient material and hashes en passant only when a legal capture exists.
 
 ## Nano, mini, and tests
 
-On Linux, `make nano` builds the 4 KiB `quark-nano` binary using Bash and xz.
-The launcher compiles the embedded source with g++ at startup. Nano retains the
-smaller UCI interface and accepts clocks in the order
-`go wtime 30000 btime 30000`.
+On Linux, `make nano` builds the 4 KiB `quark-nano` launcher. Building nano
+and TCEC requires Bash, Python 3 with the `brotli` module, and the `brotli`
+command. The launcher needs the Brotli command and a C++23 g++ with LTO support.
+It compiles the embedded source into a temporary executable on startup
+and removes it on exit.
+
+Nano uses PEXT for sliding attacks when built on x86-64 with BMI2.
+Other build hosts select the portable attack generator automatically.
+Use `make nano NANO_MODE=portable` to ship to a machine without BMI2.
+The same setting works for `make nano-bench`. Nano accepts clocks in
+the order `go wtime 30000 btime 30000`.
 
 After exporting weights, run `make nnue` for full search with an equal blend
 of NNUE and hand evaluation, or `make nnue-pure` for NNUE alone. Both embed
@@ -78,6 +85,9 @@ games. See the [NNUE guide](nnue/README.md) for tests, training and export.
 
 Run `make check` with Python 3 installed to test move generation and UCI,
 compare nano against a reference build, and verify the 4 KiB size limit.
+The perft cases run on both the full engine and the minified nano bench.
+The check also tests two consecutive searches with the nano launcher,
+portable nano, a reduced-hash TCEC build and, when exported weights exist, mini.
 See the [experiment log](docs/EXPERIMENTS.md) for benchmarks and match results.
 
 ## Acknowledgments

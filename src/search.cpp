@@ -233,43 +233,37 @@ struct Thread {
         for (i32 i = 0; i < MAX_MOVE && picker.next(board, *this, ply, i); ++i) {
 #else
         i32 move_count = board.movegen(move_list, depth || board.checkers);
-        i32 first = 0;
+        for (i32 k = 0; k < move_count; k++) {
+            i32 move = move_list[k];
+            move_scores[k] =
+                // Hash move
+                move == tt.move ? 1e8 :
+                // Quiet moves
+                board.quiet(move) ?
+                    // Quiet history
+                    qhist[board.stm][move & 4095] +
+                    // Conthist 4-ply
+                    stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
+                    // Conthist 2-ply
+                    2.1 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
+                    // Conthist 1-ply
+                    2.2 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)] :
+                // Noisy moves
+                    // MVV
+                    VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] * 16 +
+                    // Noisy history
+                    nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] +
+                    // SEE
+                    board.see(move, 0) * 2e7 - 1e7;
+        }
+
         for (i32 i = 0; i < move_count; i++) {
-            if (i == first) {
-                for (i32 k = first; k < move_count; k++) {
-                    i32 move = move_list[k];
-
-                    move_scores[k] =
-                        // Hash move
-                        move == tt.move ? 1e8 :
-                        // Quiet moves
-                        board.quiet(move) ?
-                            // Quiet history
-                            qhist[board.stm][move & 4095] +
-                            // Conthist 4-ply
-                            stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
-                            // Conthist 2-ply
-                            2.1 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
-                            // Conthist 1-ply
-                            2.2 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)] :
-                        // Noisy moves
-                            // MVV
-                            VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] * 16 +
-                            // Noisy history
-                            nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] +
-                            // SEE
-                            board.see(move, 0) * 2e7 - 1e7;
-                }
-            }
-
-            if (i >= first) {
-                i32 next = i;
-                for (i32 k = i + 1; k < move_count; k++)
-                    if (move_scores[k] > move_scores[next])
-                        next = k;
-                swap(move_list[i], move_list[next]);
-                swap(move_scores[i], move_scores[next]);
-            }
+            i32 next = i;
+            for (i32 k = i + 1; k < move_count; k++)
+                if (move_scores[k] > move_scores[next])
+                    next = k;
+            swap(move_list[i], move_list[next]);
+            swap(move_scores[i], move_scores[next]);
 #endif
 #ifdef OB
             board.prefetch_child(move_list[i]);
@@ -280,11 +274,6 @@ struct Thread {
                 depth_next = depth - 1;
 
             // Start nodes count
-#ifdef OB
-            bool root = !id && !ply;
-#else
-            i32 root = !ply;
-#endif
             u64 nodes_start = nodes;
 
             // Quiet pruning and SEE pruning in qsearch
@@ -415,7 +404,11 @@ struct Thread {
                 return DRAW;
 
             // Update root moves nodes count
-            if (root)
+#ifdef OB
+            if (!id && !ply)
+#else
+            if (!ply)
+#endif
                 nodes_table[move & 4095] += nodes - nodes_start;
 
             // Update score
@@ -434,7 +427,7 @@ struct Thread {
 #ifdef OB
                 if (!ply) root_move = move;
 #else
-                if (root)
+                if (!ply)
                     BEST_MOVE = move;
 #endif
             }
@@ -629,13 +622,13 @@ struct Thread {
                     STOP = true;
             }
 #else
-#ifndef QUARK_NANO
 #ifdef OB_MINI
             if (!BENCH)
 #endif
-            cout << "info depth " << depth << " score cp " << score << " pv ",
-                cout.put(97 + move_from(BEST_MOVE) % 8).put(49 + move_from(BEST_MOVE) / 8).put(97 + move_to(BEST_MOVE) % 8).put(49 + move_to(BEST_MOVE) / 8).put(" nbrq"[move_promo(BEST_MOVE)]) << endl;
-#endif
+                printf("info depth %d score cp %d pv %c%c%c%c%c\n", depth, score,
+                       97 + move_from(BEST_MOVE) % 8, 49 + move_from(BEST_MOVE) / 8,
+                       97 + move_to(BEST_MOVE) % 8, 49 + move_to(BEST_MOVE) / 8,
+                       " nbrq"[move_promo(BEST_MOVE)]);
             if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
 #ifdef QUARK_NANO
                 break;
@@ -659,7 +652,10 @@ struct Thread {
 #ifdef OB_MINI
         if (!BENCH)
 #endif
-            printf("bestmove %c%c%c%c%c\n", 97 + move_from(BEST_MOVE) % 8, 49 + move_from(BEST_MOVE) / 8, 97 + move_to(BEST_MOVE) % 8, 49 + move_to(BEST_MOVE) / 8, " nbrq"[move_promo(BEST_MOVE)]);
+            printf("bestmove %c%c%c%c%c\n",
+                   97 + move_from(BEST_MOVE) % 8, 49 + move_from(BEST_MOVE) / 8,
+                   97 + move_to(BEST_MOVE) % 8, 49 + move_to(BEST_MOVE) / 8,
+                   " nbrq"[move_promo(BEST_MOVE)]);
 #endif
     }
 };

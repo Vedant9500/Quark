@@ -7,11 +7,13 @@ python3 tests/uci.py ./quark
 check_perft() {
     expected=$1
     shift
-    actual=$(./quark perft "$@" | awk 'END{print $1}')
-    if [ "$actual" != "$expected" ]; then
-        echo "perft $* returned $actual, expected $expected" >&2
-        exit 1
-    fi
+    for engine in ./quark ./quark-nano-bench; do
+        actual=$("$engine" perft "$@" | awk 'END{print $1}')
+        if [ "$actual" != "$expected" ]; then
+            echo "$engine perft $* returned $actual, expected $expected" >&2
+            exit 1
+        fi
+    done
 }
 check_perft 197281 4
 check_perft 4865609 5
@@ -26,7 +28,9 @@ check_perft 263 3 'k3r3/8/8/8/1b6/8/8/4K3 w - - 0 1'
 check_perft 506 3 '8/3p4/8/k6R/8/8/8/K7 b - - 0 1'
 check_perft 228 3 'k7/8/8/8/8/5n2/8/4K3 w - - 0 1'
 
-# Match mini's aspiration window and pseudo-legal move generation. Filtering
+echo 'Full and minified nano passed perft'
+
+# Match nano's aspiration window and pseudo-legal move generation. Filtering
 # illegal evasions earlier can change the selection order of equal scores.
 reference=$(mktemp)
 trap 'rm -f "$reference"' EXIT
@@ -47,3 +51,11 @@ echo "Nano and reference bench both searched $nodes nodes"
 make tcec nano
 wc -c quark-tcec quark-nano
 test "$(wc -c < quark-nano)" -le 4096
+
+# Mini's exported weights are optional in a clean checkout.
+if test -f nnue/build/mini_net.bin && test -f nnue/build/mini_meta.h; then
+    make mini
+    python3 tests/packed.py --mini
+else
+    python3 tests/packed.py
+fi

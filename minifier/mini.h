@@ -120,6 +120,8 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "cout",
     "put",
     "endl",
+    "end",
+    "abort",
     "printf",
     "puts",
     "__builtin_ctzll",
@@ -127,8 +129,6 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "__builtin_bswap64",
     "__builtin_prefetch",
     "__builtin_ia32_pext_di",
-    "__attribute__",
-    "always_inline",
     "vector",
     "abs",
     "istream",
@@ -352,10 +352,10 @@ inline bool is_function(const std::vector<std::string>& tokens, size_t index)
 // Get name
 inline std::string get_name(size_t index, bool nano)
 {
-    // The two source streams compress best with different identifier orders.
-    // Select each alphabet by swapping letters and measuring the Brotli output.
+    // Nano uses an identifier order tuned for Brotli. Other targets keep
+    // their own order so changes to nano do not affect the packed NNUE build.
     const std::string_view alphabet = nano ?
-        "toapcJjisNrbkqhXnwvdTulSKVeQgLxRmfUEHOzyWP_MBZYGDICAF0123456789" :
+        "admMLnpueiKHjIybVgSOGlkPJXsFqcfzRot_TvrwAUQNEBZDYWxhC0123456789" :
         "etrcouanpiqW_YfyZbRlzxVHmsSdkUDCBwKMXFEjJgTIOvNLQPAhG0123456789";
     const auto letters = alphabet.size() - 10;
 
@@ -365,161 +365,54 @@ inline std::string get_name(size_t index, bool nano)
     return {alphabet[index / alphabet.size()], alphabet[index % alphabet.size()]};
 };
 
-// Unifiy all the source code files into one
-inline std::string get_unified(bool nnue, bool nano)
+// Select the target before tokenization. A disabled outer branch must stay
+// disabled across nested #else directives (e.g. OB around the BMI2 code).
+inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench)
 {
+    std::set<std::string> enabled;
+    if (nano) enabled.insert("QUARK_NANO");
+    if (pext) enabled.insert("QUARK_PEXT");
+    if (bench) enabled.insert("OB_MINI");
+    if (nnue) {
+        enabled.insert("QUARK_NNUE");
+        enabled.insert("OB_CORE");
+    }
+    if (!nano && !nnue) enabled.insert("OB_TCEC");
+
     std::string result;
-    
-    // Files to be unified in order
-    const std::string FILES[] = {
-        "chess.cpp",
-        "eval.cpp",
-        "board.cpp",
-        "search.cpp",
-        "main.cpp"
-    };
-
-    // Iterate over the files
-    for (auto& file_name : FILES) {
-        // Open the file
-        auto file = std::ifstream(std::string("src/") + file_name);
-
-        // Read each line
+    for (auto name : {"chess.cpp", "eval.cpp", "board.cpp", "search.cpp", "main.cpp"}) {
+        std::ifstream file(std::string("src/") + name);
+        if (!file) throw std::runtime_error(std::string("Cannot read ") + name);
+        std::vector<bool> parents;
+        bool active = true;
         std::string line;
-
-        // Select the mini evaluator before stripping the nested OB blocks.
-        int depth = 0;
-        bool skip = false;
         while (std::getline(file, line)) {
-            // Nested nano choices in an excluded branch must stay excluded.
-            if (!skip && (line.starts_with("#ifdef QUARK_NANO") || line.starts_with("#ifndef QUARK_NANO"))) {
-                depth = 1;
-                skip = nano == line.starts_with("#ifndef");
-                continue;
+            if (line.starts_with("#if")) {
+                std::istringstream directive(line);
+                std::string op, flag;
+                directive >> op >> flag;
+                // The full engine has #if expressions inside excluded blocks.
+                if (active && op != "#ifdef" && op != "#ifndef")
+                    throw std::runtime_error("Unsupported directive: " + line);
+                parents.push_back(active);
+                active = active && (enabled.contains(flag) != (op == "#ifndef"));
+            } else if (line.starts_with("#elif")) {
+                throw std::runtime_error("Unsupported directive: " + line);
+            } else if (line.starts_with("#else")) {
+                if (parents.empty()) throw std::runtime_error("Unmatched #else");
+                active = parents.back() && !active;
+            } else if (line.starts_with("#endif")) {
+                if (parents.empty()) throw std::runtime_error("Unmatched #endif");
+                active = parents.back();
+                parents.pop_back();
+            } else if (active && !line.starts_with("#include") && !line.starts_with("#define OB")) {
+                result += line + '\n';
             }
-            if (line.starts_with("#ifdef OB_TCEC")) {
-                depth = 1;
-                skip = nano || nnue;
-                continue;
-            }
-            if (line.starts_with("#ifdef QUARK_NNUE") || line.starts_with("#ifndef QUARK_NNUE") ||
-                line.starts_with("#ifdef OB_CORE") || line.starts_with("#ifndef OB_NNUE")) {
-                depth = 1;
-                // OB_CORE selects the search rules shared by full and 32 KiB.
-                // OB_NNUE is reserved for the full engine's accumulator stack.
-                skip = !line.starts_with("#ifndef OB_NNUE") && nnue == line.starts_with("#ifndef");
-                continue;
-            }
-            if (depth) {
-                if (line.starts_with("#if")) ++depth;
-                if (depth == 1 && line.starts_with("#else")) {
-                    skip = !skip;
-                    continue;
-                }
-                if (line.starts_with("#endif") && !--depth) {
-                    skip = false;
-                    continue;
-                }
-                if (skip) continue;
-            }
-            // Skip line if it's including another file
-            auto found = line.find("#include");
-
-            if (found != std::string::npos) {
-                continue;
-            }
-
-            // Push line to the output string
-            result += line;
-            result += '\n';
         }
+        if (!parents.empty()) throw std::runtime_error(std::string("Missing #endif in ") + name);
     }
-
     return result;
-};
-
-// Remove the OB code
-inline std::string get_removed_ob(std::string str, bool is_bench)
-{
-    std::string result;
-
-    // Iterate lines
-    std::stringstream ss(str);
-    std::string line;
-
-    bool is_ob = false;
-    bool is_ob_mini = false;
-    bool is_ob_mini_else = false;
-
-    while (std::getline(ss, line)) {
-        // Find the OB declaration
-        auto found_define = line.find("#define OB");
-
-        if (found_define != std::string::npos) {
-            continue;
-        }
-
-        // Find the start of OB code
-        auto found_ifdef = line.find("#ifdef OB");
-
-        if (found_ifdef != std::string::npos) {
-            if (line.find("#ifdef OB_MINI") != std::string::npos && is_bench) {
-                is_ob = false;
-                is_ob_mini = true;
-                is_ob_mini_else = false;
-            }
-            else {
-                is_ob = true;
-                is_ob_mini = false;
-                is_ob_mini_else = false;
-            }
-
-            continue;
-        }
-
-        // Find the end of OB code
-        bool found_else = line.find("#else") != std::string::npos;
-        bool found_endif = line.find("#endif") != std::string::npos;
-
-        // If we don't allow bench
-        if (is_ob) {
-            if (found_else || found_endif) {
-                is_ob = false;
-            }
-
-            continue;
-        }
-
-        // If we allow bench
-        if (is_ob_mini) {
-            if (found_else) {
-                is_ob_mini_else = true;
-                continue;
-            }
-
-            if (found_endif) {
-                is_ob_mini = false;
-                is_ob_mini_else = false;
-                continue;
-            }
-
-            if (is_ob_mini_else) {
-                continue;
-            }
-        }
-
-        // Skip #else and #endif
-        if (found_else || found_endif) {
-            continue;
-        }
-
-        // Push line to the output string
-        result += line;
-        result += '\n';
-    }
-
-    return result;
-};
+}
 
 // Remove comments
 inline std::string get_removed_comments(std::string str)

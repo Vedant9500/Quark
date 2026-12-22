@@ -29,11 +29,15 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    // Check if we allow bench in minified code
-    bool is_bench = argc > 1 && std::string(argv[1]) == "bench";
-
-    // Check TCEC build
-    bool is_tcec = argc > 1 && std::string(argv[1]) == "tcec";
+    std::string_view target = argc > 1 ? argv[1] : "native";
+    bool is_bench = target == "bench";
+    bool is_tcec = target == "tcec";
+    bool is_nnue = target == "nnue";
+    std::string_view mode = is_bench ? (argc > 2 ? argv[2] : "native") : target;
+    if (!is_tcec && !is_nnue && mode != "native" && mode != "portable") {
+        std::cerr << "Expected native or portable nano mode\n";
+        return 1;
+    }
 
     // Create output file
     std::string output;
@@ -41,18 +45,22 @@ int main(int argc, char *argv[])
     output += "#include<bits/stdc++.h>\n";
 
     // Unify all source code files
-    bool is_nnue = argc > 1 && std::string(argv[1]) == "nnue";
     bool nano = !is_nnue && !is_tcec;
-    auto str = get_unified(is_nnue, nano);
-
-    // Remove OpenBench codes
-    str = get_removed_ob(str, is_bench);
+    // The launcher compiles with -march=native. Use the portable attack
+    // generator on other CPUs or when packaging for a different host.
+    bool pext = false;
+#ifdef __x86_64__
+    pext = nano && mode != "portable" && __builtin_cpu_supports("bmi2");
+#endif
+    auto str = get_unified(is_nnue, nano, pext, is_bench);
 
     // Replace scores
     str = get_replaced_scores(str);
 
     // Find all the constants
-    auto constants = get_constants(str, is_tcec);
+    // The TCEC smoke test uses the ordinary 8 MiB table instead of 256 GiB.
+    bool small_hash = is_tcec && argc > 2 && std::string_view(argv[2]) == "small";
+    auto constants = get_constants(str, is_tcec && !small_hash);
 
     // Remove define
     str = get_removed_define(str);
@@ -94,11 +102,15 @@ int main(int argc, char *argv[])
     // Rename
     tokens = get_renamed(tokens, nano);
 
-    // Remove redundant math stuffs
     tokens = get_removed_redundant_math(tokens);
-    if (nano) {
-        for (auto& token : tokens) {
-            if (token.ends_with("ull")) token.replace(token.size() - 3, 3, "ul");
+    // On LP64 both suffixes give 64-bit shifts. Never rewrite string data.
+    if (nano && sizeof(unsigned long) == 8) {
+        bool quoted = false;
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            auto& token = tokens[i];
+            if (is_in_string(tokens, i)) quoted = !quoted;
+            if (!quoted && token.ends_with("ull") && std::isdigit(static_cast<unsigned char>(token.front())))
+                token.pop_back();
         }
     }
 

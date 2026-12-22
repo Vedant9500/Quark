@@ -41,10 +41,9 @@ check-nnue: embed-net
 	python3 tests/uci.py ./nnue/build/test$(SUFFIX)
 	python3 nnue/test_nnue.py
 
+NANO_MODE ?= native
 nano: minifier
-	./mini | ./compress.sh | cat launcher.sh - >quark-nano
-	chmod +x quark-nano
-	@echo compressed size: `du -b quark-nano`
+	./compress.sh quark-nano $(NANO_MODE)
 
 mini:
 	@if [ ! -f nnue/build/mini_net.bin ] || [ ! -f nnue/build/mini_meta.h ]; then \
@@ -54,13 +53,11 @@ mini:
 	python3 nnue/pack_mini.py --net nnue/build/mini_net.bin --meta nnue/build/mini_meta.h --out quark-mini
 
 tcec: minifier
-	./mini tcec | ./compress.sh | cat launcher.sh - >quark-tcec
-	chmod +x quark-tcec
-	@echo compressed size: `du -b quark-tcec`
+	./compress.sh quark-tcec tcec
 
 nano-bench: minifier
-	./mini bench
-	g++ -DNDEBUG -std=c++23 -O3 -march=native -pthread $(OSFLAG) mini.cpp -o quark-nano-bench$(SUFFIX)
+	./mini bench $(NANO_MODE)
+	g++ -DNDEBUG -std=c++23 -O3 -flto -march=native -pthread $(OSFLAG) mini.cpp -o quark-nano-bench$(SUFFIX)
 
 v1:
 	g++ -DNDEBUG -std=c++23 -O3 -march=x86-64 -pthread $(OSFLAG) src/main.cpp -o $(BIN_X86_64_V1)

@@ -9,7 +9,7 @@
 #include "../tests/regression.cpp"
 #endif
 
-#ifdef OB
+#ifdef OB_MINI
 u64 perft(Board& board, i32 depth, bool is_root = FALSE) {
     if (depth <= 0) {
         return 1;
@@ -31,16 +31,16 @@ u64 perft(Board& board, i32 depth, bool is_root = FALSE) {
 
         nodes += children;
 
+#ifdef OB
         if (is_root) {
             cout << move_str(moves[i]) << " - " << children << std::endl;
         }
+#endif
     }
 
     return nodes;
 }
-#endif
 
-#ifdef OB_MINI
 void bench()
 {
     // Fens from Iris
@@ -121,16 +121,60 @@ i32 main() {
 
     for (i32 i = 0; i < 832; i++)
         KEYS[i / 64][i % 64] = rng();
-#ifdef OB
+#ifndef QUARK_PEXT
     for (i32 i = 0; i < 64; i++)
         DIAG[0][i ^ 56] = BSWAP(DIAG[1][i] = ray(1ull << i, 0, se) | ray(1ull << i, 0, nw));
 #endif
 
-#ifdef OB
     CASTLE_MASK[H1] = CASTLED_WK;
     CASTLE_MASK[A1] = CASTLED_WQ;
     CASTLE_MASK[H8] = CASTLED_BK;
     CASTLE_MASK[A8] = CASTLED_BQ;
+
+#ifndef QUARK_NNUE
+    for (i32 sq = 0; sq < 64; sq++)
+        for (i32 type = PAWN; type < TYPE_NONE; type++)
+            PST[type][sq] = MATERIAL[type] + (
+                get_data(type * 8 + sq / 8 + INDEX_PST_RANK) +
+                get_data(type * 8 + sq % 8 + INDEX_PST_FILE) + OFFSET_PST
+            ) * SCALE;
+#endif
+
+#ifdef QUARK_PEXT
+    u64* next = SLIDERS;
+    for (i32 sq = 0; sq < 64; sq++) {
+        u64 bit = 1ull << sq;
+        auto& table = ATTACKS[sq];
+        table.knight = north(nw(bit) | ne(bit)) | south(sw(bit) | se(bit)) |
+                       east(ne(bit) | se(bit)) | west(nw(bit) | sw(bit));
+        for (i32 rook = 0; rook < 2; rook++) {
+            table.moves[rook] = next;
+            u64 occ = 0;
+            // The first pass has no blockers and builds the complete mask.
+            // Edge squares cannot change a ray. Subsequent passes enumerate
+            // subsets of that same mask in increasing PEXT index order.
+            do {
+#ifdef OB_MINI
+                if (next == end(SLIDERS)) abort();
+#endif
+                for (auto step : {rook ? north : nw, rook ? south : se, rook ? east : ne, rook ? west : sw}) {
+                    table.king |= step(bit);
+                    for (u64 target = step(bit); target; target = step(target)) {
+                        if (step(target)) table.mask[rook] |= target;
+                        *next |= target;
+                        if (target & occ) break;
+                    }
+                }
+                next++;
+            } while (occ = (occ - table.mask[rook]) & table.mask[rook]);
+        }
+    }
+#ifdef OB_MINI
+    if (next != end(SLIDERS)) abort();
+#endif
+#endif
+
+#ifdef OB
     for (i32 sq = 0; sq < 64; sq++) {
         u64 bit = 1ull << sq;
         auto& table = ATTACKS[sq];
@@ -140,51 +184,11 @@ i32 main() {
                      nw(bit) | ne(bit) | sw(bit) | se(bit);
         table.knight = north(nw(bit) | ne(bit)) | south(sw(bit) | se(bit)) |
                        east(ne(bit) | se(bit)) | west(nw(bit) | sw(bit));
-
-        for (i32 type = PAWN; type < TYPE_NONE; type++)
-            PST[type][sq] = MATERIAL[type] + (
-                get_data(type * 8 + sq / 8 + INDEX_PST_RANK) +
-                get_data(type * 8 + sq % 8 + INDEX_PST_FILE) + OFFSET_PST
-            ) * SCALE;
     }
 
     for (i32 d = 2; d < 64; d++)
         for (i32 l = 1; l < 64; l++)
             REDt[d][l] = log(d) * log(l + 1) * LMR_FACTOR + LMR_BASE;
-#endif
-
-#ifdef QUARK_NANO
-    CASTLE_MASK[H1] = CASTLED_WK;
-    CASTLE_MASK[A1] = CASTLED_WQ;
-    CASTLE_MASK[H8] = CASTLED_BK;
-    CASTLE_MASK[A8] = CASTLED_BQ;
-    u64* next = SLIDERS;
-    for (i32 sq = 0; sq < 64; sq++) {
-        for (i32 type = PAWN; type < TYPE_NONE; type++)
-            PST[type][sq] = MATERIAL[type] + (
-                get_data(type * 8 + sq / 8 + INDEX_PST_RANK) +
-                get_data(type * 8 + sq % 8 + INDEX_PST_FILE) + OFFSET_PST
-            ) * SCALE;
-        u64 bit = 1ull << sq, file = ~0ull/255 << (sq % 8), rank = 0xffull << (sq & -8);
-        u64 edges = (0xff000000000000ffull & ~rank) | (~0ull/255*129 & ~file);
-        auto& table = ATTACKS[sq];
-        table.king = north(bit) | south(bit) | east(bit) | west(bit) | nw(bit) | ne(bit) | sw(bit) | se(bit);
-        table.knight = north(nw(bit) | ne(bit)) | south(sw(bit) | se(bit)) | east(ne(bit) | se(bit)) | west(nw(bit) | sw(bit));
-        table.bishop_mask = (ray(bit, 0, nw) | ray(bit, 0, ne) | ray(bit, 0, sw) | ray(bit, 0, se)) & ~edges;
-        table.rook_mask = (file | rank) & ~bit & ~edges;
-        auto fill = [&](u64 mask, auto attacks) {
-            u64* start = next;
-            u64 occ = 0;
-            do *next++ = attacks(occ); while (occ = (occ - mask) & mask);
-            return start;
-        };
-        table.bishop = fill(table.bishop_mask, [&](u64 occ) {
-            return ray(bit, occ, nw) | ray(bit, occ, ne) | ray(bit, occ, sw) | ray(bit, occ, se);
-        });
-        table.rook = fill(table.rook_mask, [&](u64 occ) {
-            return ray(bit, occ, north) | ray(bit, occ, south) | ray(bit, occ, east) | ray(bit, occ, west);
-        });
-    }
 #endif
 
 #ifdef OB
@@ -221,9 +225,7 @@ i32 main() {
                 return hyperbola(bit, occ, bit ^ file) | ray(bit, occ, east) | ray(bit, occ, west);
             });
         }
-#ifndef QUARK_NANO
         if (next != end(SLIDERS)) abort();
-#endif
     }
 #endif
 #endif
@@ -253,13 +255,11 @@ i32 main() {
         bench();
         return 0;
     }
-#endif
 
-#ifdef OB
     // Perft
     if (argc > 2 && std::string(argv[1]) == "perft") {
         if (argc > 3) {
-            istringstream fen(argv[3]);
+            stringstream fen(argv[3]);
             BOARD.from_fen(fen);
         } else {
             BOARD.startpos();
@@ -279,29 +279,29 @@ i32 main() {
     return uci();
 #else
     // Mini UCI
-#ifdef QUARK_NNUE
-    static Thread engine;
-#endif
-#ifdef QUARK_NANO
+#ifndef OB_TCEC
     static Thread engine;
 #endif
     string token;
-    puts("uciok");
 
     while (getline(cin, token)) {
         stringstream tokens(token);
         tokens >> token;
 
-        // Uci isready
-        if (token[0] == 'i')
+        if (token == "uci")
+            puts("uciok");
+        else if (token[0] == 'i')
             puts("readyok");
-#ifdef QUARK_NNUE
+#ifndef OB_TCEC
         else if (token == "ucinewgame") {
             engine = {};
+#ifdef QUARK_NANO
+            memset(TTABLE, 0, sizeof TTABLE);
+#else
             memset(TTABLE, 0, 8ull << TT_BITS);
+#endif
         }
 #endif
-
         // Uci position
         else if (token[0] == 'p') {
             BOARD.startpos();

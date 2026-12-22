@@ -534,11 +534,10 @@ struct Board {
                     phases[color] += PHASE[type];
 
                     // PST
-#ifdef OB
                     eval += PST[type][square];
+#ifdef OB
                     {
 #else
-                    eval += PST[type][square];
                     if (!type) {
                         // The loop already guarantees a friendly pawn on square.
 #ifdef QUARK_NANO
@@ -549,7 +548,7 @@ struct Board {
                             eval += (get_data(square / 8 + INDEX_PHALANX) + OFFSET_PHALANX) * SCALE;
 
                         // Passed pawn (ahead only, excluding own square)
-                        if (!(~0ull/255 << square + 8 & (pawns_them | pawns_threats)))
+                        if (!(~0ull / 255 << square + 8 & (pawns_them | pawns_threats)))
                             eval += (
                                 // Passed pawn
                                 get_data(square / 8 + INDEX_PASSER) +
@@ -578,11 +577,11 @@ struct Board {
                         eval += POPCNT(mobility & colors[!color] & ~pieces[PAWN]) * S(22, 8);
 #endif
                         // Open file
-                        if (!(~0ull/255 << square % 8 & pieces[PAWN]))
+                        if (!(~0ull / 255 << square % 8 & pieces[PAWN]))
                             eval += (type > QUEEN) * KING_OPEN + (type == ROOK) * ROOK_OPEN;
 
                         // Semi open file
-                        if (!(~0ull/255 << square % 8 & pawns_us))
+                        if (!(~0ull / 255 << square % 8 & pawns_us))
                             eval += (type > QUEEN) * KING_SEMIOPEN + (type == ROOK) * ROOK_SEMIOPEN;
 
                         if (type > QUEEN)
@@ -635,15 +634,9 @@ struct Board {
 #ifdef OB_FULL
         phase = min(phase, 24);
 #endif
-#ifdef OB
         if (stm) eval = -eval;
         return (
             i16(eval) * phase +
-#else
-        return (
-            // Midgame eval
-            i16(eval = stm ? -eval : eval) * phase +
-#endif
             // Endgame eval
 #ifdef OB_FULL
             // A negative packed midgame score borrowed one endgame unit.
