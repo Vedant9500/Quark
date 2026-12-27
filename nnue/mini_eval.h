@@ -212,6 +212,9 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
 #ifdef NNUE_ENC
     if (hdr.encoding != NNUE_ENC) return false;
 #endif
+#ifdef NNUE_L1
+    if (l1 != NNUE_L1 || buckets != NNUE_BUCKETS) return false;
+#endif
     size_t off = sizeof(Header);
     const size_t h = hdr.hidden;
     const size_t n_in = hdr.num_inputs;
@@ -295,7 +298,12 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
         NET.l1_w_t.assign(l1 * np, 0);
         for (size_t j = 0; j < 2 * h; ++j)
             for (size_t k = 0; k < l1; ++k)
+#if defined(__AVX512VNNI__) && NNUE_L1 == 16
+                // One dword per output, four adjacent input weights per lane.
+                NET.l1_w_t[(j / 4 * 16 + k) * 4 + j % 4] = NET.l1_w_q[j * l1 + k];
+#else
                 NET.l1_w_t[k * np + j] = NET.l1_w_q[j * l1 + k];
+#endif
         off += h * l1;
     }
 #endif
@@ -372,6 +380,22 @@ inline int32_t evaluate(const Acc& acc, int stm) {
         sum = NET.out_b_q[bkt];
         const auto* wo = NET.w_out_q.data() + bkt * l1;
         const int64_t ls = NET.l1_s_q;
+#if defined(__AVX512VNNI__) && NNUE_L1 == 16
+        // Split the dot products into four independent dependency chains.
+        __m512i sums[4]{};
+        for (int j = 0; j < np; j += 16)
+            for (int i = 0; i < 4; ++i) {
+                int word;
+                std::memcpy(&word, a8 + j + i * 4, 4);
+                sums[i] = _mm512_dpbusd_epi32(sums[i], _mm512_set1_epi32(word),
+                    _mm512_loadu_si512(NET.l1_w_t.data() + (j + i * 4) * 16));
+            }
+        int dots[16];
+        _mm512_storeu_si512(dots, _mm512_add_epi32(_mm512_add_epi32(sums[0], sums[1]),
+                                                  _mm512_add_epi32(sums[2], sums[3])));
+        for (int k = 0; k < l1; ++k) {
+            int32_t d = NET.l1_b_q[k] + dots[k];
+#else
 #ifdef __AVX2__
         const __m256i ones = _mm256_set1_epi16(1);
 #endif
@@ -390,6 +414,7 @@ inline int32_t evaluate(const Acc& acc, int stm) {
             d += _mm_cvtsi128_si32(s);
 #else
             for (int j = 0; j < 2 * h; ++j) d += int32_t(a8[j]) * w[j];
+#endif
 #endif
             const int h1 = int(std::clamp((int64_t(d) * ls + 32768) >> 16, int64_t(0), int64_t(256)));
             sum += int64_t(h1 * h1 * wo[k]);

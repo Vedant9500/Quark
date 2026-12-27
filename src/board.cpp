@@ -258,7 +258,7 @@ struct Board {
 #ifdef OB
         __builtin_prefetch(tt_cluster(hash));
 #else
-#ifdef QUARK_NANO
+#ifndef OB_TCEC
         __builtin_prefetch(TTABLE + (hash >> TT_SHIFT));
 #endif
 #endif
@@ -362,7 +362,7 @@ struct Board {
             pawns_targets = 0;
         }
 #endif
-#ifdef OB
+#ifdef OB_TABLES
         u64 king_targets = targets;
         u64 allowed = ~0ull;
 #ifndef CHECK_MINI
@@ -374,8 +374,6 @@ struct Board {
             pawns_targets &= allowed | (enpassant < SQUARE_NONE ? 1ull << enpassant : 0);
         }
 #endif
-#endif
-#ifdef OB
         // Test the destination of each push independently. A double push
         // can interpose even if the intermediate square is outside the ray.
         add_pawn_moves(list, pawns_push & allowed, stm ? -8 : 8);
@@ -389,7 +387,7 @@ struct Board {
         add_pawn_moves(list, (stm ? sw(pawns) : ne(pawns)) & pawns_targets, stm ? -9 : 9);
 
         // King
-#ifdef OB
+#ifdef OB_TABLES
         add_moves(list, king_targets, occupied, pieces[KING] & colors[stm], KING);
 #else
         add_moves(list, targets, occupied, pieces[KING] & colors[stm], KING);

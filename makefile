@@ -45,12 +45,13 @@ NANO_MODE ?= native
 nano: minifier
 	./compress.sh quark-nano $(NANO_MODE)
 
+MINI_MODE ?= native
 mini:
 	@if [ ! -f nnue/build/mini_net.bin ] || [ ! -f nnue/build/mini_meta.h ]; then \
 		echo "mini (32 KiB NNUE) weights not built yet. See nnue/README.md to train and export them." >&2; \
 		exit 1; \
 	fi
-	python3 nnue/pack_mini.py --net nnue/build/mini_net.bin --meta nnue/build/mini_meta.h --out quark-mini
+	python3 nnue/pack_mini.py --net nnue/build/mini_net.bin --meta nnue/build/mini_meta.h --out quark-mini --mode $(MINI_MODE)
 
 tcec: minifier
 	./compress.sh quark-tcec tcec

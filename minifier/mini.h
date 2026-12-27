@@ -166,6 +166,7 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "load",
     "store",
     "popcount",
+    "has_single_bit",
     "countr_zero",
     "byteswap",
     "rotl",
@@ -371,10 +372,12 @@ inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench)
 {
     std::set<std::string> enabled;
     if (nano) enabled.insert("QUARK_NANO");
+    if (nano || nnue) enabled.insert("OB_CYCLE");
     if (pext) enabled.insert("QUARK_PEXT");
     if (bench) enabled.insert("OB_MINI");
     if (nnue) {
         enabled.insert("QUARK_NNUE");
+        enabled.insert("OB_TABLES");
         enabled.insert("OB_CORE");
     }
     if (!nano && !nnue) enabled.insert("OB_TCEC");

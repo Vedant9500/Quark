@@ -79,7 +79,9 @@ the network and support the full UCI interface. `make quark` keeps the
 hand-evaluated baseline.
 
 `make mini` builds the 32 KiB engine with NNUE, increment-aware clocks and
-persistent history. It accepts `position startpos moves ...` and
+persistent history. Like Nano, it selects PEXT on BMI2 build hosts. Use
+`make mini MINI_MODE=portable` before moving it to a machine without BMI2.
+It accepts `position startpos moves ...` and
 `go wtime 30000 btime 30000 winc 100 binc 100`. Send `ucinewgame` between
 games. See the [NNUE guide](nnue/README.md) for tests, training and export.
 

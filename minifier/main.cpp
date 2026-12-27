@@ -30,12 +30,12 @@ int main(int argc, char *argv[])
     }
 
     std::string_view target = argc > 1 ? argv[1] : "native";
-    bool is_bench = target == "bench";
+    bool is_bench = target == "bench" || target == "nnue-bench";
     bool is_tcec = target == "tcec";
-    bool is_nnue = target == "nnue";
-    std::string_view mode = is_bench ? (argc > 2 ? argv[2] : "native") : target;
-    if (!is_tcec && !is_nnue && mode != "native" && mode != "portable") {
-        std::cerr << "Expected native or portable nano mode\n";
+    bool is_nnue = target == "nnue" || target == "nnue-bench";
+    std::string_view mode = (is_bench || is_nnue) ? (argc > 2 ? argv[2] : "native") : target;
+    if (!is_tcec && mode != "native" && mode != "portable") {
+        std::cerr << "Expected native or portable mode\n";
         return 1;
     }
 
@@ -50,7 +50,7 @@ int main(int argc, char *argv[])
     // generator on other CPUs or when packaging for a different host.
     bool pext = false;
 #ifdef __x86_64__
-    pext = nano && mode != "portable" && __builtin_cpu_supports("bmi2");
+    pext = !is_tcec && mode != "portable" && __builtin_cpu_supports("bmi2");
 #endif
     auto str = get_unified(is_nnue, nano, pext, is_bench);
 
@@ -120,7 +120,7 @@ int main(int argc, char *argv[])
     }
 
     // Print to stdout
-    if (!is_bench) {
+    if (!is_bench || is_nnue) {
         std::cout << output;
     }
 

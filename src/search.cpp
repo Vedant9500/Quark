@@ -100,6 +100,11 @@ struct Thread {
         if (board.insufficient_material()) return DRAW;
 #endif
 
+#ifdef QUARK_NNUE
+        if (ply && !(board.pieces[PAWN] | board.pieces[ROOK] | board.pieces[QUEEN]) &&
+            POPCNT(board.colors[0] | board.colors[1]) <= 3) return DRAW;
+#endif
+
         // Game history and the current line form one reversible sequence.
         // Three occurrences require at least eight plies. A null move resets
         // halfmove, cutting off all positions before it.
@@ -113,7 +118,7 @@ struct Thread {
         if (ply)
             for (i32 i = 4; i <= index && i <= board.halfmove; i += 2)
 #endif
-#ifdef QUARK_NANO
+#ifdef OB_CYCLE
                 // A cycle in our search line can be repeated. Before the
                 // root we need two earlier occurrences in the game.
                 if (visited[index - i] == board.hash && (i <= ply || ++matches == 2))
@@ -161,6 +166,10 @@ struct Thread {
         if (tt.key && !is_pv && !excluded && depth <= tt.depth && tt.bound != tt.score < beta)
             return tt.score;
 
+#ifdef QUARK_NNUE
+        // Internal iterative reduction when the TT offers no move to try first.
+        if (depth >= 4 && !tt.move && !excluded) depth--;
+#endif
         // Static eval (best is still -INF here, so -best is INF)
         stack_eval[ply] = -best;
 
@@ -233,13 +242,38 @@ struct Thread {
         for (i32 i = 0; i < MAX_MOVE && picker.next(board, *this, ply, i); ++i) {
 #else
         i32 move_count = board.movegen(move_list, depth || board.checkers);
+#ifdef QUARK_NNUE
+        // Search the generated hash move before scoring the rest.
+        i32 first = 0;
+        if (tt.move)
+            for (i32 k = 0; k < move_count; k++)
+                if (move_list[k] == tt.move) {
+                    swap(move_list[0], move_list[k]);
+                    move_scores[0] = 100000000;
+                    first = 1;
+                    break;
+                }
+        for (i32 i = 0; i < move_count; i++) {
+            // Only the first non-hash iteration needs the rest of the scores.
+            for (i32 k = i; i == first && k < move_count; k++) {
+#else
         for (i32 k = 0; k < move_count; k++) {
+#endif
             i32 move = move_list[k];
             move_scores[k] =
+#ifndef QUARK_NNUE
                 // Hash move
                 move == tt.move ? 1e8 :
+#endif
                 // Quiet moves
                 board.quiet(move) ?
+#ifdef QUARK_NNUE
+                    // Do the weighted sum in tenths to avoid FMA-dependent ties.
+                    (10 * qhist[board.stm][move & 4095] +
+                     10 * stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
+                     21 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
+                     22 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)]) / 10 :
+#else
                     // Quiet history
                     qhist[board.stm][move & 4095] +
                     // Conthist 4-ply
@@ -248,6 +282,7 @@ struct Thread {
                     2.1 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
                     // Conthist 1-ply
                     2.2 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)] :
+#endif
                 // Noisy moves
                     // MVV
                     VALUE[board.board[move_to(move)] / 2 % TYPE_NONE] * 16 +
@@ -257,9 +292,15 @@ struct Thread {
                     board.see(move, 0) * 2e7 - 1e7;
         }
 
+#ifndef QUARK_NNUE
         for (i32 i = 0; i < move_count; i++) {
+#endif
             i32 next = i;
+#ifdef QUARK_NNUE
+            for (i32 k = i + 1; i >= first && k < move_count; k++)
+#else
             for (i32 k = i + 1; k < move_count; k++)
+#endif
                 if (move_scores[k] > move_scores[next])
                     next = k;
             swap(move_list[i], move_list[next]);
@@ -277,18 +318,37 @@ struct Thread {
             u64 nodes_start = nodes;
 
             // Quiet pruning and SEE pruning in qsearch
-            if (!depth && best > -WIN && move_scores[i] < 1e6)
+#ifdef QUARK_NNUE
+            // In check, a quiet escape can beat the first legal reply.
+            if (!depth && !board.checkers &&
+#else
+            if (!depth && best > -WIN &&
+#endif
+                move_scores[i] < GOOD_CAPTURE)
                 break;
 
             // Quiet scores only decrease. After either test fails, only losing
             // captures can still matter.
-#ifdef OB_CORE
-            if (ply && !is_pv && best > -WIN && is_quiet &&
-#else
-            if (ply && best > -WIN && is_quiet &&
+            if (
+#ifdef QUARK_NNUE
+                depth &&
 #endif
+                ply &&
+#ifdef OB_CORE
+                !is_pv &&
+#endif
+                best > -WIN && is_quiet &&
                 (quiet_count > ((QUIET_BASE + depth * depth) >> !is_improving) ||
                  (depth < 10 && !board.checkers && stack_eval[ply] + 76 * depth + move_scores[i] / 27 + 89 < alpha))) {
+#ifdef QUARK_NNUE
+                // The remaining quiets all fail the same pruning test.
+                for (i32 k = move_count - 1; k > i; k--)
+                    if (move_scores[k] > -GOOD_CAPTURE) {
+                        move_count--;
+                        move_scores[k] = move_scores[move_count];
+                        move_list[k] = move_list[move_count];
+                    }
+#endif
 #ifdef OB_FULL
                 picker.skip_quiets();
 #endif
@@ -296,11 +356,15 @@ struct Thread {
             }
 
             // SEE pruning in pvsearch
-#ifdef OB_CORE
-            if (ply && !is_pv && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
-#else
-            if (ply && best > -WIN && move_scores[i] < 1e6 && !board.see(move, -74 * depth))
+            if (
+#ifdef QUARK_NNUE
+                depth &&
 #endif
+                ply &&
+#ifdef OB_CORE
+                !is_pv &&
+#endif
+                best > -WIN && move_scores[i] < GOOD_CAPTURE && !board.see(move, -74 * depth))
                 continue;
 
             // Make
@@ -363,7 +427,7 @@ struct Thread {
             if (depth > LMR_MIN_DEPTH && legals) {
                 i32 reduction =
                     // Base reduction
-#ifdef OB
+#ifdef OB_TABLES
                     REDt[min(depth, 63)][min(legals, 63)] -
 #else
                     log(depth) * log(legals + 1) * LMR_FACTOR + LMR_BASE -
@@ -474,6 +538,10 @@ struct Thread {
             }
         }
 
+#ifdef QUARK_NNUE
+        // Excluding the only legal move proves singularity, not stalemate.
+        if (!legals && excluded) return alpha;
+#endif
         // Return mate score
         if (!legals && board.checkers) return ply - INF;
         if (!legals && depth) return DRAW;
@@ -498,7 +566,11 @@ struct Thread {
         }
 
         // Update transposition
+#ifdef QUARK_NNUE
+        if (!excluded && (!tt.key || depth + 4 >= tt.depth || bound == BOUND_EXACT))
+#else
         if (!excluded)
+#endif
 #ifdef OB
             slot.store({i16(board.hash), tt.move,
                         i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)),

@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LIMIT_BYTES = 32_768
 
 
-def engine_source() -> bytes:
+def engine_source(mode: str = "native") -> bytes:
     subprocess.run(["make", "minifier"], cwd=ROOT, check=True)
-    return subprocess.check_output(["./mini", "nnue"], cwd=ROOT)
+    return subprocess.check_output(["./mini", "nnue", mode], cwd=ROOT)
 
 
 def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
@@ -132,13 +132,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--net", required=True, type=Path)
     ap.add_argument("--meta", required=True, type=Path)
+    ap.add_argument("--mode", choices=("native", "portable"), default="native")
     ap.add_argument("--src", type=Path, help="Self-contained custom C++ source using QUARK_NET")
     ap.add_argument("--out", type=Path, default=Path("quark-mini"))
     ap.add_argument("--limit", type=int, default=LIMIT_BYTES)
     args = ap.parse_args()
 
     net = args.net.read_bytes()
-    source = args.src.read_bytes() if args.src else engine_source()
+    source = args.src.read_bytes() if args.src else engine_source(args.mode)
     blob, launcher, code = pack(net, args.meta.read_text(), source, custom=bool(args.src))
     total = len(blob)
     print(f"launcher={launcher} B + src_xz={code} B + net_xz={len(net)} B = {total:,} B (limit {args.limit:,} B)")

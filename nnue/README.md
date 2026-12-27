@@ -122,13 +122,50 @@ smallest LZMA encoding. It writes `nnue/build/mini_net.bin` and
 `nnue/build/mini_meta.h`. Use `--full-out PATH` for the uncompressed row-major
 payload accepted by `nnue::load_file` in `mini_eval.h`.
 
+## Mini search match, December 27, 2026
+
+The updated Mini scored **267/400 (66.75%, +121.06 ±23.55 Elo)** against
+the Mini built from the starting workspace. Fastchess reported 177 wins,
+180 draws and 43 losses. Both builds used the same exported
+`h96_l1_16_b8_4ep_qs` weights. Both matched builds included a local change
+to stop searching after finding a forced mate. Without that separate change,
+the updated Mini packed to 31,092 bytes. Both engines were compiled
+once from the launchers and played with one thread and 8 MiB of hash.
+
+| Packed component | Baseline bytes | Updated bytes |
+| --- | ---: | ---: |
+| Launcher | 241 | 241 |
+| Compressed source | 6,304 | 6,898 |
+| Compressed network | 23,969 | 23,969 |
+| Total | 30,514 | 31,108 |
+
+Mini now uses the check-evasion and reduction tables, tries the cached
+move before scoring alternatives and preserves deeper transposition entries.
+It searches all legal escapes in quiescence. The clock budget, aspiration
+window and late move reductions also changed. The 16-output hidden layer
+uses AVX-512 VNNI when the launcher compiler enables it. The portable and
+native builds searched 2,377,930 bench nodes each on this network.
+
+The match used Fastchess 1.8.3 alpha (319f46b), GCC 16.2.1 and a Ryzen 7
+7840HS. Eight games ran concurrently at 1+0.01. The 200 openings started
+at entry 3001 in `8moves_v3.pgn`, separate from the tuning matches. Each
+opening was played with both colors and all 400 games ended normally.
+The five pair counts from zero to two points were 1, 17, 62, 87 and 33.
+
+Under the logistic Elo formula, +340 requires a score of 87.62% and
++360 requires 88.82%. Even a conservative one-sided 95% Hoeffding bound
+on the mean score, treating each color pair as one independent observation
+in [0, 1], gives `0.6675 + sqrt(log(20) / (2 * 200)) = 0.75404`, or about
++195 Elo. This bound applies to this candidate and match setup. It cannot
+establish an upper limit for other 32 KiB engines or time controls.
+
 ## Current best network: h96_l1_16_b8_4ep_qs
 
 Adding the `L1=16` (`int4`) + 8 piece-count output buckets head, `ENC_I4_2D_COL`
 2D-predictor encoding, TV/mirror/L1 regularization with EMA, and strict quiet
 filtering (`--tactical-filter quiet_strict`) produced `h96_l1_16_b8_4ep_qs`:
 
-- Packed `quark-mini`: **30,515 B** (`launcher=241 + src_xz=6,305 + net_xz=23,969`,
+- Packed `quark-mini` at the time of the network sweep: **30,515 B** (`launcher=241 + src_xz=6,305 + net_xz=23,969`,
   **2.60 bpw**, **2,253 B free**).
 - Exact AVX2 alignment: `2 * 96 = 192 = 6 * 32` (no tail padding). Median
   bench throughput is **3,692,321 NPS** (`+3.4%` vs `H=92` `d3`, `+5.9%` vs

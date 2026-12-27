@@ -185,7 +185,9 @@ i32 main() {
         table.knight = north(nw(bit) | ne(bit)) | south(sw(bit) | se(bit)) |
                        east(ne(bit) | se(bit)) | west(nw(bit) | sw(bit));
     }
+#endif
 
+#ifdef OB_TABLES
     for (i32 d = 2; d < 64; d++)
         for (i32 l = 1; l < 64; l++)
             REDt[d][l] = log(d) * log(l + 1) * LMR_FACTOR + LMR_BASE;
@@ -230,7 +232,7 @@ i32 main() {
 #endif
 #endif
 
-#ifdef OB
+#ifdef OB_TABLES
     // A non-king reply must capture the checker or block its ray.
     // Intersect opposing rays with each endpoint acting as a blocker.
     for (i32 from = 0; from < 64; from++)
@@ -324,7 +326,7 @@ i32 main() {
             }
             STOP = FALSE;
             TIME_START = now();
-            TIME_SOFT = remaining / 25 + increment * 3 / 4;
+            TIME_SOFT = remaining / 32 + increment * 3 / 5;
             TIME_LIMIT = TIME_START + min(remaining * 2 / 5, TIME_SOFT * 7 / 2);
             engine.start(0);
 #else

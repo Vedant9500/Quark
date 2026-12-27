@@ -11,6 +11,7 @@ using HTable = i16[12][64];
 
 #define OB
 #define OB_MINI
+#define OB_TABLES
 
 // The minifier selects QUARK_NANO for both nano targets. Use the same
 // search and evaluation in the unminified parity build.
@@ -20,6 +21,7 @@ using HTable = i16[12][64];
 #define OB_CORE
 #else
 #define QUARK_NANO 1
+#define OB_CYCLE
 #endif
 #endif
 
@@ -157,10 +159,24 @@ using HTable = i16[12][64];
     #define THREADS 1
 #endif
 
+// Captures with non-negative SEE score above this threshold.
+#ifdef QUARK_NNUE
+#define GOOD_CAPTURE 1000000
+#else
+#define GOOD_CAPTURE 1e6
+#endif
+
 // Keep the reference reduction table and the inlined formula in sync.
 #ifdef QUARK_NANO
 #define LMR_FACTOR .51
 #define LMR_BASE .79
+#define LMR_MIN_DEPTH 1
+#define QUIET_BASE 3
+#define ASPIRATION 14
+#else
+#ifdef QUARK_NNUE
+#define LMR_FACTOR .54
+#define LMR_BASE .86
 #define LMR_MIN_DEPTH 1
 #define QUIET_BASE 3
 #define ASPIRATION 14
@@ -170,6 +186,7 @@ using HTable = i16[12][64];
 #define LMR_MIN_DEPTH 2
 #define QUIET_BASE 1
 #define ASPIRATION 9
+#endif
 #endif
 
 // Time
@@ -206,8 +223,12 @@ i32 move_promo(i32 move) {
 #define BSWAP byteswap
 
 u8 CASTLE_MASK[64];
+#ifdef OB_TABLES
+u8 REDt[64][64];
+u64 EVASIONS[64][64];
+#endif
 #ifdef QUARK_PEXT
-// Only the minified BMI2 nano uses this layout. Each square has one
+// The minified BMI2 targets share this layout. Each square has one
 // occupancy mask and attack slice for bishops (0) and rooks (1).
 struct AttackTable {
     u64 knight, king, mask[2];
@@ -218,8 +239,6 @@ u64 SLIDERS[107648];
 #endif
 
 #ifdef OB
-u8 REDt[64][64];
-u64 EVASIONS[64][64];
 struct AttackTable {
     u64 knight, king, white_pawns, black_pawns;
     u64 bishop_mask, rook_mask;

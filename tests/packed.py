@@ -1,5 +1,6 @@
 """Check the minified UCI paths that the full-engine tests cannot exercise."""
 
+import lzma
 import os
 from pathlib import Path
 import platform
@@ -29,6 +30,37 @@ def search(executable, tmp, *, reset=False):
     print(f"{executable} returned legal moves in both games")
 
 
+def check_mini(work):
+    # Compile the bench variant directly so perft and fixed-depth search use
+    # the same move generator, history and network as the launcher.
+    net = work / "weights"
+    net.write_bytes(lzma.decompress(Path("nnue/build/mini_net.bin").read_bytes()))
+    nodes = []
+    for mode in ("native", "portable"):
+        exe = work / ("mini-" + mode)
+        flags = ["-march=native"] if mode == "native" else []
+        if mode == "portable" and platform.machine() == "x86_64":
+            flags = ["-march=x86-64"]
+        source = subprocess.check_output(["./mini", "nnue-bench", mode])
+        subprocess.run(["g++", "-O3", "-std=c++23", *flags,
+                        "-include", "nnue/build/mini_meta.h", "-include", "nnue/mini_eval.h",
+                        "-xc++", "-o", exe, "-"], input=source, check=True)
+
+        def count(*args):
+            out = subprocess.check_output([exe, *args], env=dict(os.environ, QUARK_NET=str(net)),
+                                          text=True, timeout=90)
+            return int(out.split()[0])
+
+        assert count("perft", "5") == 4865609
+        # EP evasion, double check and a double push blocking a ray.
+        assert count("perft", "3", "k7/8/8/3pP3/4K3/8/8/8 w - d6 0 1") == 217
+        assert count("perft", "3", "k3r3/8/8/8/1b6/8/8/4K3 w - - 0 1") == 263
+        assert count("perft", "3", "8/3p4/8/k6R/8/8/8/K7 b - - 0 1") == 506
+        nodes.append(count("bench"))
+    assert nodes[0] == nodes[1] > 0, nodes
+    print(f"Native and portable Mini passed perft and both searched {nodes[0]} nodes")
+
+
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     tmp = work / "temp files"
@@ -42,3 +74,4 @@ with tempfile.TemporaryDirectory() as directory:
         search(work / name, tmp, reset=name == "portable")
     if "--mini" in sys.argv:
         search("./quark-mini", tmp, reset=True)
+        check_mini(work)
