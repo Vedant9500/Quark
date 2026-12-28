@@ -1,14 +1,17 @@
 # Quark 32 KiB NNUE
 
-`make mini` packs the small UCI engine and an exported network into
+`make mini` packs the small UCI engine and the bundled network into
 `quark-mini`. It checks the **32,768-byte limit** before replacing the
 executable. The launcher compiles the engine at startup and loads the weights
 from a temporary file. The original 4 KiB hand-evaluated engine is `make nano`.
 
-## Using an exported network
+## Building the engines
 
-Run these commands from the repository root with `nnue/build/mini_net.bin`
-available. The full engines embed the network at compile time, so they can
+Run these commands from the repository root. Mini uses `nnue/mini/mini_net.bin`
+and the adjacent `mini_meta.h`. Set `MINI_NET=path` to supply a different
+network and `MINI_META=path` if its header is in another directory.
+The full NNUE engines require a separate export in `nnue/build/mini_net.bin`.
+They embed the network at compile time, so they can
 run outside the repository without PyTorch, xz or an external weights file.
 
 | Command | Binary | Evaluation |
@@ -16,7 +19,7 @@ run outside the repository without PyTorch, xz or an external weights file.
 | `make quark` | `quark` | Full search with hand evaluation |
 | `make nnue` | `quark-nnue` | Full search with the average of hand and NNUE scores |
 | `make nnue-pure` | `quark-nnue-pure` | Full search with NNUE alone |
-| `make mini` | `quark-mini` | Compact search with NNUE alone, requires matching `mini_meta.h` |
+| `make mini` | `quark-mini` | Compact search with bundled NNUE |
 
 The full builds accept `NET=path` for another compressed network or the raw
 payload from `export.py --full-out`. The default `NNUE_FLAGS=-march=native`
@@ -32,7 +35,7 @@ material and piece-square term.
 Run `make check-nnue` with the exported weights. It compares incremental
 updates with a full refresh across special moves and null moves, exercises
 full UCI and runs the Python and packed mini tests. `make check` covers
-the original HCE and nano targets.
+the HCE, Nano and bundled Mini targets.
 
 ## Before training
 
@@ -101,7 +104,7 @@ network must fit alongside the actual launcher and engine. A 28 KiB network
 can exceed the total budget. Recheck size after training because compression
 depends on the weights.
 
-The example below matches the current best `h96_l1_16_b8_4ep_qs` network
+The example below matches the original `h96_l1_16_b8_4ep_qs` network
 (`768 -> 96x2 -> 16 -> 8 buckets`, `int4`, `ENC_I4_2D_COL`). Choose the
 configuration from the sweep before committing to the long run.
 
@@ -114,13 +117,99 @@ python3 nnue/train.py --device cuda --quant int4 --hidden 96 --l1 16 \
   --out /mnt/games/quark-nnue/v3/h96_l1_16_b8_4ep_qs.pt
 
 python3 nnue/export.py /mnt/games/quark-nnue/v3/h96_l1_16_b8_4ep_qs.pt --tune-lzma
-make mini
+make mini MINI_NET=nnue/build/mini_net.bin
 ```
 
 Export checks the first 2,048 validation rows by default and chooses the
 smallest LZMA encoding. It writes `nnue/build/mini_net.bin` and
 `nnue/build/mini_meta.h`. Use `--full-out PATH` for the uncompressed row-major
 payload accepted by `nnue::load_file` in `mini_eval.h`.
+
+## Mini evaluation speed and matches, December 29, 2026
+
+The 31,434-byte launcher scored **372.5/500 (74.50%, +186.25 ±25.10 Elo)**
+against the original Mini from December 27. It won 280, drew 185 and
+lost 35. Fastchess used entries 27501–27750 in `8moves_v3.pgn`, with both
+colors at 1+0.01, eight concurrent games and the same hardware, compiler
+and engine settings as the earlier matches below. Some tests shared
+the CPU during the match. The five pair counts were 1, 13, 55, 102 and 79.
+Both builds included the local forced-mate stop. The clean build without
+that change used 31,421 bytes. The portable launcher with it used 31,359.
+
+The score needed for +340 is 87.62%, or at least 438.5 points in 500
+games. For this launcher the one-sided 95% Hoeffding upper bound on the
+score is `0.745 + sqrt(log(20) / (2 * 250)) = 0.82240`, or +266.26 Elo,
+assuming independent opening pairs. That does not establish a limit for
+other networks, searches or clocks.
+
+Mini now combines source, destination and capture updates into one pass
+per accumulator. Quiet history reuses the attack map computed for neural
+evaluation. In seven alternating benchmark runs, median throughput rose
+from 3,134,021 to 3,191,058 nodes/s. Both versions searched 3,331,465
+nodes. The engines produced identical output through depth six on 300
+positions, including en passant, castling and promotion sequences.
+
+A separate experiment cached neural scores in the transposition table
+and changed reductions and history. Against the December 28 build it
+scored +27.85 ±20.34 Elo at 0.5+0.005 and −9.04 ±19.21 Elo at 1+0.01,
+each over 500 games. Against the original Mini it scored 669.5/900
+(+185.23 Elo) across two 1+0.01 matches. On the original 200 opening
+pairs, it gained 28.5 points over the December 27 result. The mixed
+results led me to retain the December 28 search. A 128-unit model with
+more inputs also lost to the experimental search by 32.67 ±23.05 Elo
+in 480 games at 0.5+0.005 despite lower validation error.
+
+## Bundled Mini, December 28, 2026
+
+The packed launcher scored **384.5/500 (76.90%, +208.93 ±28.65 Elo)** against
+the original December 27 starting Mini. It won 317, drew 135 and lost 48.
+The original opponent used `h96_l1_16_b8_4ep_qs`. Both sides included the
+same local forced-mate stopping rule. The tested launcher used 31,220 bytes,
+comprising 241 bytes of shell, 8,240 bytes of compressed source and 22,739
+bytes of weights.
+
+The match used the same machine and Fastchess settings as the December 27
+test below, with entries 25201–25450 in `8moves_v3.pgn` at 1+0.01. The
+engines were compiled once from the launchers. All games ended normally.
+The pair counts from zero to two points were 3, 13, 45, 90 and 99. Other
+tests shared the CPU during this run. Fastchess reports a 95% interval.
+Assuming independent opening pairs, a one-sided 95% Hoeffding upper bound
+is `0.769 + sqrt(log(20) / (2 * 250)) = 0.84640`, or +296.48 Elo.
+The bound describes this candidate at this clock and cannot establish a
+ceiling on other 32 KiB implementations.
+
+A prototype scored +231.21 ±27.62 Elo against the same baseline in a
+separate 500-game match starting at opening 24201. It sometimes returned
+a move from an incomplete iteration. The final build keeps the move
+reported for the last completed iteration.
+
+Mini splits quiet history by attacks on the source and destination squares.
+The search also uses mate-distance pruning, ProbCut, a variable null-move
+reduction and retuned search margins. Mini remembers principal variation
+nodes in the transposition table and adjusts time allocation based on
+move stability and score changes. Static scores scale with piece count.
+
+The bundled int4 model keeps the 96-unit transformer, 16-unit hidden layer
+and eight piece-count buckets. Each perspective mirrors files when its king
+is on a–d. Header flag bit 3 signals this orientation and 32 additional rows
+of feature weights at the end of the decoded payload. Each row stores two
+signed weights per byte, low nibble first with an offset of eight. Their
+quantization step is one quarter of the corresponding piece-square step.
+Four lookup tables sum two groups of eight rows per side. Features include
+attacks on higher-value pieces, the bishop pair, weak targets, passed pawns,
+space and king pressure. This format is specific to Mini. The Python
+exporter above produces the original format, which Mini still accepts.
+
+A separate CPU trainer fine-tuned the original checkpoint on 47,432,690
+quiet rows from the first 20 shards of each data source over 20,811 updates
+of 8,192 samples. A second stage added passed-pawn, king and space features
+and ran 12,720 more updates on the same data. Of 234,488 filtered validation
+rows, 185,768 had scores within ±450 cp. Mean absolute integer error on
+that subset fell from 79.88 to 74.95 cp after the first stage and to
+73.76 cp after the second. The training filter excluded HF validation
+boards and their reflections.
+It did not explicitly exclude AV validation boards, so the match is the
+primary evidence for playing strength.
 
 ## Mini search match, December 27, 2026
 
@@ -159,7 +248,7 @@ in [0, 1], gives `0.6675 + sqrt(log(20) / (2 * 200)) = 0.75404`, or about
 +195 Elo. This bound applies to this candidate and match setup. It cannot
 establish an upper limit for other 32 KiB engines or time controls.
 
-## Current best network: h96_l1_16_b8_4ep_qs
+## Original network h96_l1_16_b8_4ep_qs
 
 Adding the `L1=16` (`int4`) + 8 piece-count output buckets head, `ENC_I4_2D_COL`
 2D-predictor encoding, TV/mirror/L1 regularization with EMA, and strict quiet

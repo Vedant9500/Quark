@@ -23,12 +23,21 @@ struct Board {
     nnue::Acc acc;
 #endif
 
+#ifdef QUARK_THREATS
+    null edit(i32 square, i32 piece, i32 update = 1) {
+#else
     null edit(i32 square, i32 piece) {
+#endif
         // Remove any pieces that exist in this square
         i32 p = board[square];
 #ifdef QUARK_NNUE
+#ifdef QUARK_THREATS
+        if (update && p < PIECE_NONE) nnue::apply_piece(acc, p % 2, p / 2, square, -1);
+        if (update && piece < PIECE_NONE) nnue::apply_piece(acc, piece % 2, piece / 2, square, 1);
+#else
         if (p < PIECE_NONE) nnue::apply_piece(acc, p % 2, p / 2, square, -1);
         if (piece < PIECE_NONE) nnue::apply_piece(acc, piece % 2, piece / 2, square, 1);
+#endif
 #endif
 
         if (p < PIECE_NONE)
@@ -223,9 +232,17 @@ struct Board {
         halfmove++;
         halfmove *= board[to] > BLACK_KING && piece > BLACK_PAWN;
 
-        // Move piece
+        // Fuse the main piece edits into one accumulator pass. Castling
+        // rook moves and en passant victims still use the ordinary edits.
+#ifdef QUARK_THREATS
+        i32 promote = move_promo(move) ? move_promo(move) * 2 + stm : piece;
+        acc.apply_piece(from, to, piece, promote, board[to]);
+        edit(to, promote, 0);
+        edit(from, PIECE_NONE, 0);
+#else
         edit(to, move_promo(move) ? move_promo(move) * 2 + stm : piece);
         edit(from, PIECE_NONE);
+#endif
 
         // Enpassant
         hash ^= KEYS[PIECE_NONE][enpassant];
@@ -263,6 +280,11 @@ struct Board {
 #endif
 #endif
 
+#ifdef QUARK_THREATS
+        // A king crossing the center changes the orientation of one accumulator.
+        if (piece >= WHITE_KING && ((from ^ to) & 4))
+            nnue::refresh_side(acc, stm, board);
+#endif
         // Update side to move
         stm ^= 1;
 
@@ -458,10 +480,69 @@ struct Board {
 
     i32 eval() const {
 #else
+#ifdef QUARK_THREATS
+    i32 eval(u64& danger) {
+#else
     i32 eval() {
 #endif
+#endif
 #ifdef QUARK_NNUE
-        return nnue::evaluate(acc, stm);
+#ifdef QUARK_THREATS
+        // The low two bytes describe tactical features. Bits 0..4 encode pawn and minor-piece threats,
+        // attacks on the queen, the bishop pair and double attacks near the king.
+        // Bits 5..7 mark attacks on pieces and weak pawn or piece targets.
+        u64 occ = colors[0] | colors[1], controls[2], twice[2];
+        u64 flags[2]{};
+        for (i32 c = 0; c < 2; c++) {
+            u64 us = colors[c], them = colors[!c], pawns = us & pieces[PAWN],
+                cover = c ? sw(pawns) | se(pawns) : nw(pawns) | ne(pawns),
+                ring = attack(us & pieces[KING], 0, KING), minors = 0, rooks = 0;
+            controls[c] = cover | ring;
+            twice[c] = cover & ring;
+            for (u64 men = us & ~pawns & ~pieces[KING]; men; men &= men - 1) {
+                i32 sq = LSB(men), t = board[sq] / 2;
+                u64 moves = attack(1ull << sq, occ, t);
+                twice[c] |= moves & controls[c];
+                controls[c] |= moves;
+                if (t < ROOK) minors |= moves;
+                if (t == ROOK) rooks |= moves;
+            }
+            flags[c] = !!(cover & them & ~pieces[PAWN]) +
+                       2 * !!(minors & them & pieces[ROOK]) +
+                       4 * !!((minors | rooks) & them & pieces[QUEEN]) +
+                       8 * (POPCNT(us & pieces[BISHOP]) > 1) +
+                       16 * !!(twice[c] & attack(them & pieces[KING], 0, KING)) +
+                       32 * !!(controls[c] & them & ~pieces[PAWN]);
+        }
+        for (i32 c = 0; c < 2; c++) {
+            u64 weak = controls[c] & colors[!c] & (~controls[!c] | (twice[c] & ~twice[!c]));
+            flags[c] += 64 * !!(weak & pieces[PAWN]) + 128 * !!(weak & ~pieces[PAWN]);
+            // The upper two bytes encode passed pawns, king pressure,
+            // space and undefended targets. Fill the files behind enemy
+            // pawns and their neighbors to identify passers.
+            u64 enemy = colors[!c] & pieces[PAWN], ours = colors[c] & pieces[PAWN];
+            u64 block = enemy | east(enemy) | west(enemy);
+            block = c ? block << 8 : block >> 8;
+            block |= c ? block << 8 : block >> 8;
+            block |= c ? block << 16 : block >> 16;
+            block |= c ? block << 32 : block >> 32;
+            // A passer is advanced if it has reached the sixth rank.
+            u64 passed = ours & ~block, advanced = passed & (c ? 0xffffffull : 0xffffff0000000000ull);
+            u64 zone = attack(colors[!c] & pieces[KING], 0, KING);
+            i32 space = POPCNT(controls[c] & ~controls[!c]) - POPCNT(controls[!c] & ~controls[c]);
+            i32 extra = !!passed + 2 * !!advanced + 4 * !!((c ? south(passed) : north(passed)) & ~occ & ~controls[!c])
+                + 8 * (POPCNT(zone & controls[c]) >= 3) + 16 * !!(zone & controls[c] & ~twice[!c])
+                + 32 * (space > 0) + 64 * (space > 7) + 128 * !!(weak & ~controls[!c]);
+            flags[c] += extra * 65536;
+        }
+        // Quiet history needs the same opponent attack map.
+        danger = controls[!stm];
+        i32 score = nnue::evaluate(acc, stm, flags[0] + flags[1] * 256);
+#else
+        i32 score = nnue::evaluate(acc, stm);
+#endif
+        // Reduce the influence of the network on pruning in sparse endings.
+        return score * (145 + 4 * POPCNT(colors[0] | colors[1])) / 240;
 #else
 #ifdef QUARK_NANO
         i32 eval = 0;
@@ -692,6 +773,10 @@ struct Board {
             }
         }
 
+#ifdef QUARK_THREATS
+        for (i32 c = 0; c < 2; c++)
+            if (!(LSB(pieces[KING] & colors[c]) & 4)) nnue::refresh_side(acc, c, board);
+#endif
         // Side to move
         fen >> token;
 

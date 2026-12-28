@@ -4,6 +4,51 @@
 #include "../nnue/full_eval.h"
 #endif
 
+// Mini's NNUE scores and history tables use separately tuned margins.
+// Keep the other targets' original constants in one place. The minifier
+// substitutes the numbers directly in each packed build.
+#ifdef QUARK_NNUE
+#define PAWN_CORR_DIV 139
+#define CONT_CORR_DIV 162
+#define RFP_MARGIN 82
+#define RFP_IMPROVING 43
+#define NMP_MARGIN 40
+#define FUTILITY_MARGIN 45
+#define FUTILITY_HISTORY_DIV 24
+#define FUTILITY_BASE 64
+#define SEE_MARGIN 57
+#define DOUBLE_MARGIN 16
+#define TRIPLE_MARGIN 49
+#define QUIET_LMR_DIV 10240
+#define CAPTURE_LMR_DIV 2800
+#define DEEPER_MARGIN 74
+#define SHALLOWER_MARGIN 3
+#define HISTORY_BONUS 235
+#define HISTORY_CAP 1550
+#define CORR_LIMIT 430
+#define CORR_SCALE 3
+#else
+#define PAWN_CORR_DIV 105
+#define CONT_CORR_DIV 118
+#define RFP_MARGIN 70
+#define RFP_IMPROVING 70
+#define NMP_MARGIN 28
+#define FUTILITY_MARGIN 76
+#define FUTILITY_HISTORY_DIV 27
+#define FUTILITY_BASE 89
+#define SEE_MARGIN 74
+#define DOUBLE_MARGIN 9
+#define TRIPLE_MARGIN 33
+#define QUIET_LMR_DIV 8432
+#define CAPTURE_LMR_DIV 3990
+#define DEEPER_MARGIN 50
+#define SHALLOWER_MARGIN 7
+#define HISTORY_BONUS 200
+#define HISTORY_CAP 1715
+#define CORR_LIMIT 596
+#define CORR_SCALE 7
+#endif
+
 // History
 null update_history(i16& entry, i32 bonus) {
     entry += bonus - entry * abs(bonus) / HIST_MAX;
@@ -51,7 +96,11 @@ struct Thread {
     i32 root_move;
     SearchResult completed;
 #endif
+#ifdef QUARK_NNUE
+    i16 qhist[2][2][2][4096],
+#else
     i16 qhist[2][4096],
+#endif
         corrhist[2][CORRHIST_SIZE],
         stack_eval[STACK_SIZE],
         cutoff_count[STACK_SIZE];
@@ -159,16 +208,37 @@ struct Thread {
             tt = {};
 #endif
 
+#ifdef QUARK_NNUE
+        // Bit 2 marks positions previously searched on the principal variation.
+        i32 pvnode = is_pv || (tt.bound & 4);
+        tt.bound &= 3;
+#endif
         // Convert mate distances from node-relative to root-relative.
         tt.score += abs(tt.score) >= WIN ? (tt.score > 0 ? -ply : ply) : 0;
 
         // Cutoff
         if (tt.key && !is_pv && !excluded && depth <= tt.depth && tt.bound != tt.score < beta)
+#ifdef QUARK_NNUE
+        {
+            // A hash hit might be a partial-key collision. Check the source
+            // before indexing continuation history by the moving piece.
+            if (depth && tt.move && tt.score >= beta && board.quiet(tt.move) && board.board[move_from(tt.move)] < PIECE_NONE)
+                update_history(stack_conthist[ply + 3][0][board.board[move_from(tt.move)]][move_to(tt.move)], 120 * min(depth, 8));
+#endif
             return tt.score;
+#ifdef QUARK_NNUE
+        }
+#endif
 
 #ifdef QUARK_NNUE
         // Internal iterative reduction when the TT offers no move to try first.
-        if (depth >= 4 && !tt.move && !excluded) depth--;
+        if (depth >= 4 + pvnode && !tt.move && !excluded) depth--;
+        // No mate from this ply can fall outside these bounds.
+        if (ply) {
+            alpha = max(alpha, ply - INF);
+            beta = min(beta, INF - ply - 1);
+            if (alpha >= beta) return alpha;
+        }
 #endif
         // Static eval (best is still -INF here, so -best is INF)
         stack_eval[ply] = -best;
@@ -176,6 +246,9 @@ struct Thread {
         // Cutoff count
         cutoff_count[ply + 1] = 0;
         
+#ifdef QUARK_NNUE
+        u64 danger = 0;
+#endif
         // Check guard
         if (!board.checkers) {
 #ifdef OB_NNUE
@@ -184,15 +257,19 @@ struct Thread {
 #ifdef OB
             eval = stack_eval[ply] = static_eval +
 #else
+#ifdef QUARK_THREATS
+            eval = stack_eval[ply] = board.eval(danger) +
+#else
             eval = stack_eval[ply] = board.eval() +
 #endif
+#endif
                 // Pawn corrhist
-                corrhist[board.stm][board.hash_corrhist[HASH_PAWN] % CORRHIST_SIZE] / 105 +
+                corrhist[board.stm][board.hash_corrhist[HASH_PAWN] % CORRHIST_SIZE] / PAWN_CORR_DIV +
                 // Non-pawn corrhist
                 corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_WHITE] % CORRHIST_SIZE] / 131 +
                 corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_BLACK] % CORRHIST_SIZE] / 131 +
                 // Contcorrhist 1-ply
-                stack_conthist[ply + 3][0][0][0] / 118 +
+                stack_conthist[ply + 3][0][0][0] / CONT_CORR_DIV +
                 // Contcorrhist 2-ply
                 stack_conthist[ply + 2][0][1][0] / 210;
 
@@ -212,11 +289,11 @@ struct Thread {
                 return eval;
 
             // Reverse futility pruning
-            if (!is_pv && !excluded && depth && depth < 9 && eval < WIN && eval > beta + 70 * depth - 70 * is_improving)
+            if (!is_pv && !excluded && depth && depth < 9 && eval < WIN && eval > beta + RFP_MARGIN * depth - RFP_IMPROVING * is_improving)
                 return (eval + beta) / 2;
 
             // Null move pruning
-            if (!is_pv && !excluded && depth > 2 && eval > beta + 28 && board.colors[board.stm] & ~board.pieces[PAWN] & ~board.pieces[KING]) {
+            if (!is_pv && !excluded && depth > 2 && eval > beta + NMP_MARGIN && board.colors[board.stm] & ~board.pieces[PAWN] & ~board.pieces[KING]) {
                 Board child = board;
 
                 child.stm ^= 1;
@@ -230,7 +307,11 @@ struct Thread {
 #endif
                 stack_conthist[ply + 4] = conthist[WHITE_PAWN];
 
+#ifdef QUARK_NNUE
+                score = -search(child, -beta, -alpha, ply + 1, depth - 4 - depth / 3 - min(3, (eval - beta) / 300));
+#else
                 score = -search(child, -beta, -alpha, ply + 1, depth - 4 - depth / 3);
+#endif
 
                 if (score >= beta)
                     return score < WIN ? score : beta;
@@ -243,6 +324,23 @@ struct Thread {
 #else
         i32 move_count = board.movegen(move_list, depth || board.checkers);
 #ifdef QUARK_NNUE
+        // Split quiet history by whether the move escapes or enters an attack.
+        auto history = [&](i32 move) -> i16& {
+            return qhist[board.stm][danger >> move_from(move) & 1][danger >> move_to(move) & 1][move & 4095];
+        };
+        // Checked nodes skip evaluation and still need the map.
+#ifdef QUARK_THREATS
+        if (depth && board.checkers) {
+#else
+        if (depth) {
+#endif
+            u64 enemy = board.colors[!board.stm], pawns = enemy & board.pieces[PAWN];
+            danger = board.stm ? nw(pawns) | ne(pawns) : sw(pawns) | se(pawns);
+            for (u64 men = enemy & ~pawns; men; men &= men - 1) {
+                i32 sq = LSB(men);
+                danger |= attack(1ull << sq, enemy | board.colors[board.stm], board.board[sq] / 2);
+            }
+        }
         // Search the generated hash move before scoring the rest.
         i32 first = 0;
         if (tt.move)
@@ -269,10 +367,10 @@ struct Thread {
                 board.quiet(move) ?
 #ifdef QUARK_NNUE
                     // Do the weighted sum in tenths to avoid FMA-dependent ties.
-                    (10 * qhist[board.stm][move & 4095] +
+                    (14 * history(move) +
                      10 * stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
-                     21 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
-                     22 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)]) / 10 :
+                     17 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
+                     26 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)]) / 10 :
 #else
                     // Quiet history
                     qhist[board.stm][move & 4095] +
@@ -339,7 +437,8 @@ struct Thread {
 #endif
                 best > -WIN && is_quiet &&
                 (quiet_count > ((QUIET_BASE + depth * depth) >> !is_improving) ||
-                 (depth < 10 && !board.checkers && stack_eval[ply] + 76 * depth + move_scores[i] / 27 + 89 < alpha))) {
+                 (depth < 10 && !board.checkers && stack_eval[ply] + FUTILITY_MARGIN * depth +
+                  move_scores[i] / FUTILITY_HISTORY_DIV + FUTILITY_BASE < alpha))) {
 #ifdef QUARK_NNUE
                 // The remaining quiets all fail the same pruning test.
                 for (i32 k = move_count - 1; k > i; k--)
@@ -364,7 +463,7 @@ struct Thread {
 #ifdef OB_CORE
                 !is_pv &&
 #endif
-                best > -WIN && move_scores[i] < GOOD_CAPTURE && !board.see(move, -74 * depth))
+                best > -WIN && move_scores[i] < GOOD_CAPTURE && !board.see(move, -SEE_MARGIN * depth))
                 continue;
 
             // Make
@@ -376,9 +475,26 @@ struct Thread {
             if (child.make(move))
                 continue;
 
+#ifdef QUARK_NNUE
+            // ProbCut. Confirm a promising capture with a reduced search
+            // before skipping the full-depth search at this node.
+            if (!is_pv && depth >= 5 && !excluded && !board.checkers && !is_quiet &&
+                abs(beta) < WIN && (!tt.key || tt.depth < depth - 3 || tt.score >= beta + 170) &&
+                board.see(move, beta + 170 - stack_eval[ply])) {
+                stack_conthist[ply + 4] = &conthist[board.board[move_from(move)]][move_to(move)];
+                i32 threshold = beta + 170;
+                if (-search(child, -threshold, 1 - threshold, ply + 1, 0) >= threshold &&
+                    -search(child, -threshold, 1 - threshold, ply + 1, depth - 4) >= threshold)
+                    return beta;
+            }
+#endif
             // Singular extension
 #ifdef OB_CORE
+#ifdef QUARK_NNUE
+            if (ply && depth > 5 + pvnode && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#else
             if (ply && depth > 5 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#endif
 #else
             if (ply && depth > 3 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
 #endif
@@ -397,9 +513,9 @@ struct Thread {
                         // Single extension
                         1 +
                         // Double extension
-                        (!is_pv && score < singular_beta - 9) +
+                        (!is_pv && score < singular_beta - DOUBLE_MARGIN) +
                         // Triple extension
-                        (!is_pv && score < singular_beta - 33 && is_quiet);
+                        (!is_pv && score < singular_beta - TRIPLE_MARGIN && is_quiet);
                 // The exclusion search only tested this threshold. Use
                 // that lower bound for a multicut, even if it overshot.
 #ifdef OB_CORE
@@ -433,9 +549,14 @@ struct Thread {
                     log(depth) * log(legals + 1) * LMR_FACTOR + LMR_BASE -
 #endif
                     // PV
-                    is_pv - 
+#ifdef QUARK_NNUE
+                    pvnode -
+#else
+                    is_pv -
+#endif
                     // History
-                    (is_quiet ? move_scores[i] / 8432 : nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] / 3990) -
+                    (is_quiet ? move_scores[i] / QUIET_LMR_DIV :
+                     nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] / CAPTURE_LMR_DIV) -
                     // Give check
                     !!child.checkers +
                     // Noisy tt move
@@ -448,13 +569,21 @@ struct Thread {
 
                     // Adjust depth only for a re-search.
                     if (score > alpha)
-                        depth_next += (score > best + 50) - (score < best + 7 && reduction > 1);
+                        depth_next += (score > best + DEEPER_MARGIN) - (score < best + SHALLOWER_MARGIN && reduction > 1);
                 }
             }
 
             // Zero window search (don't do it for qsearch)
             if (score > alpha && depth && legals)
+#ifdef QUARK_NNUE
+            {
+#endif
                 score = -search(child, -alpha - 1, -alpha, ply + 1, depth_next);
+#ifdef QUARK_NNUE
+                if (is_quiet && depth_next >= 2 && score > alpha)
+                    update_history(stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)], 135 * min(depth_next, 8));
+            }
+#endif
 
             // Principal variation search and qsearch
             if (!depth || !legals || is_pv && score > alpha)
@@ -507,7 +636,7 @@ struct Thread {
                     cutoff_count[ply]++;
 
                     // History bonus
-                    i32 bonus = min(200 * depth - 60, 1715) + (stack_eval[ply] <= best) * 160;
+                    i32 bonus = min(HISTORY_BONUS * depth - 60, HISTORY_CAP) + (stack_eval[ply] <= best) * 160;
 
                     // Reward the cutoff first, then penalize earlier moves in search order.
                     for (i32 k = 0; k < legals; k++) {
@@ -519,7 +648,11 @@ struct Thread {
                         if (!board.quiet(m))
                             update_history(nhist[board.board[to] / 2 % TYPE_NONE][piece][to], delta);
                         else if (is_quiet) {
+#ifdef QUARK_NNUE
+                            update_history(history(m), delta);
+#else
                             update_history(qhist[board.stm][m & 4095], delta);
+#endif
                             update_history(stack_conthist[ply][0][piece][to], delta);
                             update_history(stack_conthist[ply + 2][0][piece][to], delta);
                             update_history(stack_conthist[ply + 3][0][piece][to], delta);
@@ -548,7 +681,7 @@ struct Thread {
 
         // Update corrhist
         if (depth && !board.checkers && (!bound || board.quiet(tt.move)) && bound != best < stack_eval[ply]) {
-            i32 bonus = clamp((best - stack_eval[ply]) * depth, -596, 596) * 7;
+            i32 bonus = clamp((best - stack_eval[ply]) * depth, -CORR_LIMIT, CORR_LIMIT) * CORR_SCALE;
 
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_PAWN] % CORRHIST_SIZE], bonus);
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_WHITE] % CORRHIST_SIZE], bonus);
@@ -577,7 +710,7 @@ struct Thread {
                         u8(min(depth, 255)), u8(bound)});
 #else
 #ifdef QUARK_NNUE
-            TTABLE[slot] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound) };
+            TTABLE[slot] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound + 4 * pvnode) };
 #else
             TTABLE[board.hash >> TT_SHIFT] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound) };
 #endif
@@ -609,7 +742,7 @@ struct Thread {
 #ifdef QUARK_NNUE
         nodes = 0;
         memset(nodes_table, 0, sizeof(nodes_table));
-        i32 completed_move = 0;
+        i32 completed_move = 0, stable_moves = 0, previous_score = 0;
 #endif
 #ifdef QUARK_NANO
         // Only histories carry over between searches. The clock and root
@@ -674,6 +807,7 @@ struct Thread {
             board.trend = clamp(board.stm ? -score : score, -81, 81);
 #endif
 #ifdef QUARK_NNUE
+            stable_moves = completed_move == BEST_MOVE ? stable_moves + 1 : 0;
             completed_move = BEST_MOVE;
 #endif
             // Print info
@@ -701,11 +835,19 @@ struct Thread {
                        97 + move_from(BEST_MOVE) % 8, 49 + move_from(BEST_MOVE) / 8,
                        97 + move_to(BEST_MOVE) % 8, 49 + move_to(BEST_MOVE) / 8,
                        " nbrq"[move_promo(BEST_MOVE)]);
+#ifdef QUARK_NNUE
+            // Allow more time after a score drop and less on a stable move.
+            if (now() > TIME_START + TIME_SOFT * (2.1 - 1.4 * nodes_table[BEST_MOVE & 4095] / nodes) *
+                (1.18 - .105 * min(stable_moves, 5)) * clamp(1.0 + (previous_score - score) * .009, .72, 1.7))
+                STOP++;
+            previous_score = score;
+#else
             if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
 #ifdef QUARK_NANO
                 break;
 #else
                 STOP++;
+#endif
 #endif
 #endif
 #ifndef QUARK_NANO

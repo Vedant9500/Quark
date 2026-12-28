@@ -79,7 +79,9 @@ the network and support the full UCI interface. `make quark` keeps the
 hand-evaluated baseline.
 
 `make mini` builds the 32 KiB engine with NNUE, increment-aware clocks and
-persistent history. Like Nano, it selects PEXT on BMI2 build hosts. Use
+persistent history. It uses the bundled network in `nnue/mini/`. To try
+an exported network, run `make mini MINI_NET=nnue/build/mini_net.bin`.
+Like Nano, it selects PEXT on BMI2 build hosts. Use
 `make mini MINI_MODE=portable` before moving it to a machine without BMI2.
 It accepts `position startpos moves ...` and
 `go wtime 30000 btime 30000 winc 100 binc 100`. Send `ucinewgame` between
@@ -89,7 +91,7 @@ Run `make check` with Python 3 installed to test move generation and UCI,
 compare nano against a reference build, and verify the 4 KiB size limit.
 The perft cases run on both the full engine and the minified nano bench.
 The check also tests two consecutive searches with the nano launcher,
-portable nano, a reduced-hash TCEC build and, when exported weights exist, mini.
+portable Nano, a reduced-hash TCEC build and both Mini move generators.
 See the [experiment log](docs/EXPERIMENTS.md) for benchmarks and match results.
 
 ## Acknowledgments

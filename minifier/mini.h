@@ -173,6 +173,7 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "nnue",
     "Acc",
     "apply_piece",
+    "refresh_side",
     "evaluate",
     "load_file",
     "getenv"
@@ -368,13 +369,14 @@ inline std::string get_name(size_t index, bool nano)
 
 // Select the target before tokenization. A disabled outer branch must stay
 // disabled across nested #else directives (e.g. OB around the BMI2 code).
-inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench)
+inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool threats)
 {
     std::set<std::string> enabled;
     if (nano) enabled.insert("QUARK_NANO");
     if (nano || nnue) enabled.insert("OB_CYCLE");
     if (pext) enabled.insert("QUARK_PEXT");
     if (bench) enabled.insert("OB_MINI");
+    if (threats) enabled.insert("QUARK_THREATS");
     if (nnue) {
         enabled.insert("QUARK_NNUE");
         enabled.insert("OB_TABLES");

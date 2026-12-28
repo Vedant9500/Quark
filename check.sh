@@ -52,10 +52,5 @@ make tcec nano
 wc -c quark-tcec quark-nano
 test "$(wc -c < quark-nano)" -le 4096
 
-# Mini's exported weights are optional in a clean checkout.
-if test -f nnue/build/mini_net.bin && test -f nnue/build/mini_meta.h; then
-    make mini
-    python3 tests/packed.py --mini
-else
-    python3 tests/packed.py
-fi
+make mini
+python3 tests/packed.py --mini

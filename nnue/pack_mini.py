@@ -13,9 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 LIMIT_BYTES = 32_768
 
 
-def engine_source(mode: str = "native") -> bytes:
+def engine_source(mode: str = "native", *, threats: bool = False) -> bytes:
     subprocess.run(["make", "minifier"], cwd=ROOT, check=True)
-    return subprocess.check_output(["./mini", "nnue", mode], cwd=ROOT)
+    args = ["./mini", "nnue", mode]
+    if threats:
+        args.append("threats")
+    return subprocess.check_output(args, cwd=ROOT)
+
+
+def uses_threats(meta: str) -> bool:
+    return bool(re.search(r"^#define NNUE_THREATS 1[ \t]*$", meta, re.MULTILINE))
 
 
 def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
@@ -31,6 +38,18 @@ def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
         "NET_RAW_BYTES": len(raw), "NET_XZ_BYTES": len(net),
     }
     actual = dict(re.findall(r"^#define NNUE_(\w+) (\d+)$", meta, re.MULTILINE))
+    if bool(flags & 8) != uses_threats(meta):
+        raise ValueError("Threat feature metadata does not match the network")
+    if flags & 8:
+        if (flags != 12 or enc != 8 or shift != 10 or l1 != 16 or inputs != 768
+                or qa != 256 or out_shift != 32 or h > 256 or not 1 <= buckets <= 16):
+            raise ValueError("Unsupported threat network layout")
+        # Header, scales and biases, bucketed output, hidden layer, piece
+        # weights (32 unreachable pawn squares omitted) and 32 threat rows.
+        expected_size = (24 + 4 * h + buckets * (2 * l1 + 4) + 2 + 4 * l1
+                         + h * l1 + h * inputs // 2)
+        if len(raw) != expected_size:
+            raise ValueError("Incorrect threat network payload size")
     if not h or any(k in actual and actual[k] != str(v) for k, v in expected.items()):
         raise ValueError("mini_meta.h does not match mini_net.bin")
     if any(k not in actual for k in ("HIDDEN", "INPUTS", "HALF_INPUT", "HYBRID", "ENC", "QA", "S_SHIFT", "OUT_SHIFT", "NET_RAW_BYTES", "NET_XZ_BYTES")):
@@ -38,9 +57,11 @@ def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
     return h, shift, enc, l1, buckets
 
 
-def strip_inactive_blocks(runtime: str, enc: int, l1: int) -> str:
+def strip_inactive_blocks(runtime: str, enc: int, l1: int, threats: bool = False) -> str:
     """Drop inactive `#if !defined(NNUE_ENC|NNUE_L1) ...` and `#ifdef/#ifndef` blocks."""
     defined = {"NNUE_HIDDEN", "NNUE_S_SHIFT", "NNUE_ENC", "NNUE_L1", "NNUE_BUCKETS"}
+    if threats:
+        defined.add("NNUE_THREATS")
     lines = runtime.splitlines()
     out: list[str] = []
     # Stack entries: (active_branch, parent_active, passthrough)
@@ -59,6 +80,9 @@ def strip_inactive_blocks(runtime: str, enc: int, l1: int) -> str:
             else:
                 keep = False
             stack.append((parent and keep, parent, False))
+            continue
+        if s == "#ifdef NNUE_THREATS" and not threats:
+            stack.append((False, parent, False))
             continue
         if s.startswith("#ifdef ") and s.split()[1] in defined:
             parent = cur_active()
@@ -99,7 +123,7 @@ def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple
         if b"nnue::evaluate(" not in source or b"nnue::load_file(" not in source:
             raise ValueError("Expected the NNUE minifier target")
         runtime = (ROOT / "nnue/mini_eval.h").read_text()
-        runtime = strip_inactive_blocks(runtime, enc, l1)
+        runtime = strip_inactive_blocks(runtime, enc, l1, uses_threats(meta))
         runtime = re.sub(r"//.*|#pragma once", "", runtime)
         runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
         defs = (
@@ -139,8 +163,9 @@ def main():
     args = ap.parse_args()
 
     net = args.net.read_bytes()
-    source = args.src.read_bytes() if args.src else engine_source(args.mode)
-    blob, launcher, code = pack(net, args.meta.read_text(), source, custom=bool(args.src))
+    meta = args.meta.read_text()
+    source = args.src.read_bytes() if args.src else engine_source(args.mode, threats=uses_threats(meta))
+    blob, launcher, code = pack(net, meta, source, custom=bool(args.src))
     total = len(blob)
     print(f"launcher={launcher} B + src_xz={code} B + net_xz={len(net)} B = {total:,} B (limit {args.limit:,} B)")
     if total > args.limit:

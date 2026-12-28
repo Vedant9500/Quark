@@ -24,7 +24,7 @@ struct Header {
     uint16_t hidden;
     uint16_t num_inputs;
     uint8_t encoding;
-    uint8_t flags; // bit0=hybrid, bit1=half_input
+    uint8_t flags; // bit0=hybrid, bit1=half_input, bit2=L1, bit3=king mirror + threats
     uint16_t qa;
     uint8_t s_shift;
     uint8_t out_shift;
@@ -62,7 +62,15 @@ inline int width() {
 #endif
 }
 
+#ifdef NNUE_THREATS
+// Lookup tables for the sums of two groups of eight int4 features per side.
+inline int8_t threat_sum[4][256][NNUE_HIDDEN];
+#endif
+
 struct Acc {
+#ifdef NNUE_THREATS
+    int mirror[2]{};
+#endif
 #ifdef NNUE_HIDDEN
     // Board copies during search must not allocate.
     std::array<int16_t, NNUE_HIDDEN> v[2]{};
@@ -72,7 +80,31 @@ struct Acc {
     int32_t base_white = 0;    // sum of base_half from White's perspective
     int8_t pc = 0;             // total pieces on board (for output buckets)
 
+#ifdef NNUE_THREATS
+    // A move changes two or three feature rows. Sum their deltas before
+    // writing each accumulator lane, using the pre-move king orientation.
+    void apply_piece(int from, int to, int piece, int dest, int victim) {
+        const int h = width();
+        pc -= victim != 12;
+        for (int c = 0; c < 2; c++) {
+            int mask = mirror[c] ^ (c * 56);
+            auto row = [&](int t, int sq) {
+                return NET.w_ft.data() + h * (384 * ((t ^ c) & 1) + 64 * (t / 2) + (sq ^ mask));
+            };
+            auto a = row(piece, from), b = row(dest, to);
+            if (victim < 12) {
+                auto d = row(victim, to);
+                for (int j = 0; j < h; j++) v[c][j] += b[j] - a[j] - d[j];
+            } else
+                for (int j = 0; j < h; j++) v[c][j] += b[j] - a[j];
+        }
+    }
+#endif
+
     void reset() {
+#ifdef NNUE_THREATS
+        mirror[0] = mirror[1] = 0;
+#endif
 #ifdef NNUE_HIDDEN
         v[0].fill(0);
         v[1].fill(0);
@@ -99,8 +131,13 @@ inline int feat_idx(int piece_color, int piece_type, int sq, int perspective) {
 
 inline void apply_piece(Acc& acc, int piece_color, int piece_type, int sq, int sign) {
     const int h = width();
+#ifdef NNUE_THREATS
+    const int iw = feat_idx(piece_color, piece_type, sq ^ acc.mirror[0], 0);
+    const int ib = feat_idx(piece_color, piece_type, sq ^ acc.mirror[1], 1);
+#else
     const int iw = feat_idx(piece_color, piece_type, sq, 0);
     const int ib = feat_idx(piece_color, piece_type, sq, 1);
+#endif
     const int8_t* ww = NET.w_ft.data() + iw * h;
     const int8_t* wb = NET.w_ft.data() + ib * h;
     int16_t* av0 = acc.v[0].data();
@@ -123,6 +160,22 @@ inline void apply_piece(Acc& acc, int piece_color, int piece_type, int sq, int s
     }
     acc.pc = int8_t(acc.pc + sign);
 }
+
+#ifdef NNUE_THREATS
+// Rebuild only the side whose king changed wings. The move has already
+// updated the piece count and the other perspective.
+inline void refresh_side(Acc& acc, int c, const uint8_t board[64]) {
+    acc.mirror[c] ^= 7;
+    acc.v[c].fill(0);
+    for (int i = 0; i < 64; ++i) {
+        int piece = board[i];
+        if (piece == 12) continue;
+        int idx = feat_idx(piece % 2, piece / 2, i ^ acc.mirror[c], c);
+        const auto* w = NET.w_ft.data() + width() * idx;
+        for (int j = 0; j < width(); ++j) acc.v[c][j] += w[j];
+    }
+}
+#endif
 
 inline void decode_weights(const uint8_t* src, size_t nbytes, Header hdr, std::vector<int8_t>& out) {
     const size_t n_in = hdr.num_inputs;
@@ -195,7 +248,12 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
     Header hdr{};
     std::memcpy(&hdr, data, sizeof(Header));
     if (!hdr.hidden || hdr.num_inputs != ((hdr.flags & 2) ? 384 : 768) ||
-        hdr.flags > 7 || hdr.qa != 256 || hdr.encoding > 8 || hdr.s_shift > 16 ||
+#ifdef NNUE_THREATS
+        hdr.flags != 12 || hdr.encoding != 8 || hdr.s_shift != 10 ||
+#else
+        hdr.flags > 7 ||
+#endif
+        hdr.qa != 256 || hdr.encoding > 8 || hdr.s_shift > 16 ||
         hdr.out_shift != 32 || hdr.out_mul <= 0)
         return false;
     const bool has_l1 = (hdr.flags & 4) != 0;
@@ -226,6 +284,11 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
     const unsigned per_byte[] = {1, 5, 2, 4, 2};
     const size_t group = per_byte[hdr.encoding / 2];
     const size_t n_weights = (hdr.encoding == 8 ? n_in - n_in / 24 : n_in) * h;
+#ifdef NNUE_THREATS
+    // The final 32 rows are threat weights, stored two per byte.
+    if (size < 16 * h) return false;
+    size -= 16 * h;
+#endif
     if (off + need + (n_weights + group - 1) / group != size) return false;
     for (size_t i = off + need; i < size; ++i) {
         int v = data[i];
@@ -326,6 +389,15 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
         NET.base_half.clear();
     }
     decode_weights(data + off, size - off, hdr, NET.w_ft);
+#ifdef NNUE_THREATS
+    for (int c = 0; c < 4; ++c)
+        for (int mask = 1; mask < 256; ++mask)
+            for (size_t j = 0; j < h; ++j) {
+                size_t index = (8 * c + __builtin_ctz(mask)) * h + j;
+                int nibble = (data[size + index / 2] >> (4 * (index & 1))) & 15;
+                threat_sum[c][mask][j] = threat_sum[c][mask & (mask - 1)][j] + nibble - 8;
+            }
+#endif
     NET.loaded = true;
     return true;
 }
@@ -345,10 +417,27 @@ inline bool load_file(const char* path) {
     return load_bytes(buf.data(), buf.size());
 }
 
+#ifdef NNUE_THREATS
+inline int32_t evaluate(const Acc& raw, int stm, unsigned flags) {
+    // Threat weights use one quarter of the piece-square quantization step.
+    Acc acc;
+    acc.pc = raw.pc;
+    for (int c = 0; c < 2; ++c) {
+        auto white = threat_sum[c][flags & 255], black = threat_sum[!c][flags >> 8 & 255];
+        auto extra1 = threat_sum[c + 2][flags >> 16 & 255], extra2 = threat_sum[!c + 2][flags >> 24];
+        for (int j = 0; j < width(); ++j)
+            acc.v[c][j] = 4 * raw.v[c][j] + white[j] + black[j] + extra1[j] + extra2[j];
+    }
+#else
 inline int32_t evaluate(const Acc& acc, int stm) {
+#endif
     const int h = width();
 #ifdef NNUE_S_SHIFT
+#ifdef NNUE_THREATS
+    constexpr int shift = NNUE_S_SHIFT + 2;
+#else
     constexpr int shift = NNUE_S_SHIFT;
+#endif
 #else
     const int shift = NET.hdr.s_shift;
 #endif
@@ -371,10 +460,25 @@ inline int32_t evaluate(const Acc& acc, int stm) {
         for (int p = 0; p < 2; ++p) {
             const auto* a = acc.v[stm ^ p].data();
             const int base = p * h;
+#if defined(__AVX512BW__) && NNUE_S_SHIFT == 10 && NNUE_ENC == 8 && NNUE_HIDDEN % 32 == 0
+            // Even at 32 pieces plus all 32 threats the shifted sum fits int16.
+            // Center the unsigned scale before the signed rounded multiply.
+            for (int j = 0; j < h; j += 32) {
+                auto v = _mm512_slli_epi16(_mm512_loadu_si512(a + j), 15 - shift);
+                auto s = _mm512_xor_si512(_mm512_loadu_si512(NET.s_q.data() + j), _mm512_set1_epi16(-32768));
+                auto x = _mm512_add_epi16(v, _mm512_mulhrs_epi16(v, s));
+                x = _mm512_adds_epi16(x, _mm512_loadu_si512(NET.b_ft_q.data() + j));
+                x = _mm512_max_epi16(x, _mm512_setzero_si512());
+                x = _mm512_slli_epi16(_mm512_min_epi16(x, _mm512_set1_epi16(256)), 7);
+                x = _mm512_srli_epi16(_mm512_mulhi_epu16(x, x), 6);
+                _mm256_storeu_si256((__m256i*)(a8 + base + j), _mm512_cvtusepi16_epi8(x));
+            }
+#else
             for (int j = 0; j < h; ++j) {
                 const int x = std::clamp(NET.b_ft_q[j] + ((a[j] * NET.s_q[j] + half) >> shift), 0, 256);
                 a8[base + j] = uint8_t(std::min(255, (x * x) >> 8));
             }
+#endif
         }
         const int bkt = std::clamp((int(acc.pc) - 2) / (32 / bkts), 0, bkts - 1);
         sum = NET.out_b_q[bkt];
@@ -452,6 +556,10 @@ inline void refresh_from_board(const uint8_t board[64], Acc& acc) {
         uint8_t p = board[sq];
         if (p < 12) apply_piece(acc, p & 1, p >> 1, sq, 1);
     }
+#ifdef NNUE_THREATS
+    for (int i = 0; i < 64; ++i)
+        if (board[i] / 2 == 5 && !(i & 4)) refresh_side(acc, board[i] & 1, board);
+#endif
 }
 
 } // namespace nnue

@@ -22,6 +22,15 @@ def search(executable, tmp, *, reset=False):
     legal.update(("b1a3", "b1c3", "g1f3", "g1h3"))
     moves = [line.split()[1] for line in reply if line.startswith("bestmove ")]
     assert len(moves) == 2 and all(move in legal for move in moves), reply
+    if executable == "./quark-mini":
+        # On a timeout the reported move must agree with the last completed PV.
+        pv = None
+        for line in reply:
+            if line.startswith("info depth "):
+                pv = line.split()[-1]
+            if line.startswith("bestmove "):
+                assert pv == line.split()[1], reply
+                pv = None
     if reset:
         # After ucinewgame the first iteration must see the same empty histories.
         first = [line for line in reply if line.startswith("info depth 1 score cp ")]
@@ -34,16 +43,20 @@ def check_mini(work):
     # Compile the bench variant directly so perft and fixed-depth search use
     # the same move generator, history and network as the launcher.
     net = work / "weights"
-    net.write_bytes(lzma.decompress(Path("nnue/build/mini_net.bin").read_bytes()))
+    net.write_bytes(lzma.decompress(Path("nnue/mini/mini_net.bin").read_bytes()))
+    evaluator = work / "mini-eval"
+    subprocess.run(["g++", "-O3", "-std=c++23", "-march=native", "tests/mini_eval.cpp",
+                    "-o", evaluator], check=True)
+    subprocess.run([evaluator, net], check=True)
     nodes = []
     for mode in ("native", "portable"):
         exe = work / ("mini-" + mode)
         flags = ["-march=native"] if mode == "native" else []
         if mode == "portable" and platform.machine() == "x86_64":
             flags = ["-march=x86-64"]
-        source = subprocess.check_output(["./mini", "nnue-bench", mode])
+        source = subprocess.check_output(["./mini", "nnue-bench", mode, "threats"])
         subprocess.run(["g++", "-O3", "-std=c++23", *flags,
-                        "-include", "nnue/build/mini_meta.h", "-include", "nnue/mini_eval.h",
+                        "-include", "nnue/mini/mini_meta.h", "-include", "nnue/mini_eval.h",
                         "-xc++", "-o", exe, "-"], input=source, check=True)
 
         def count(*args):

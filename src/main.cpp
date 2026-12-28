@@ -326,8 +326,8 @@ i32 main() {
             }
             STOP = FALSE;
             TIME_START = now();
-            TIME_SOFT = remaining / 32 + increment * 3 / 5;
-            TIME_LIMIT = TIME_START + min(remaining * 2 / 5, TIME_SOFT * 7 / 2);
+            TIME_SOFT = remaining / 31 + increment * 3 / 5;
+            TIME_LIMIT = TIME_START + min(remaining * 2 / 5, TIME_SOFT * 9 / 2);
             engine.start(0);
 #else
             tokens >> token >> TIME_LIMIT;

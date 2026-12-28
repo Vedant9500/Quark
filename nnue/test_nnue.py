@@ -1,6 +1,7 @@
 """Run with python3 nnue/test_nnue.py. No external datasets or GPU needed."""
 import itertools
 import json
+import lzma
 import random
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from export import (
     xz_compress,
 )
 from model import QMAX_MAP, NNUEConfig, TinyNNUE, forward_quantized_np
-from pack_mini import LIMIT_BYTES, ROOT, engine_source, pack
+from pack_mini import LIMIT_BYTES, ROOT, check_meta, engine_source, pack
 
 
 def records(n):
@@ -194,6 +195,40 @@ class PipelineTests(unittest.TestCase):
                     net.write_bytes(build_raw_payload(blob, enc))
                     out = subprocess.check_output([exe, net], input=raw[:, :64].tobytes())
                     np.testing.assert_array_equal(np.frombuffer(out, "<i4"), expected)
+
+    def test_bundled_mini_metadata(self):
+        folder = ROOT / "nnue/mini"
+        net = (folder / "mini_net.bin").read_bytes()
+        meta = (folder / "mini_meta.h").read_text()
+        self.assertEqual(check_meta(net, meta), (96, 10, 8, 16, 8))
+        with self.assertRaisesRegex(ValueError, "Threat feature metadata"):
+            check_meta(net, meta.replace("NNUE_THREATS 1", "NNUE_THREATS 0"))
+        with self.assertRaisesRegex(ValueError, "payload size"):
+            check_meta(xz_compress(lzma.decompress(net)[:-1]), meta)
+
+    def test_native_mini_parity(self):
+        # Exercise the fixed-width path with unsigned scales on both sides
+        # of 32768 and activations that saturate at either end.
+        cfg = NNUEConfig(hidden=96, quant="int4", l1=16, out_buckets=8)
+        model = TinyNNUE(cfg)
+        with torch.no_grad():
+            model.ft_bias.uniform_(-0.3, 1.3)
+            model.l1_bias.uniform_(0.0, 0.5)
+        blob = model.export_quantized()
+        blob["s_q"][:] = np.linspace(1, 65535, 96, dtype=np.uint16)
+        payload = build_raw_payload(blob, 8)
+        net, meta, exe = (self.folder / name for name in ("net.raw", "meta.h", "native"))
+        net.write_bytes(payload)
+        write_meta_header(meta, blob, 8, len(xz_compress(payload)), len(payload))
+        subprocess.run(["g++", "-std=c++23", "-O3", "-march=native", "-include", meta,
+                        ROOT / "nnue/test_eval.cpp", "-o", exe], check=True)
+        raw = records(24)
+        for i, row in enumerate(raw):
+            row[8:8+i+1] = np.arange(i + 1) % 5 + 1
+        s, t, _, _ = decode(raw)
+        expected = forward_quantized_np(blob, s.numpy(), t.numpy())
+        out = subprocess.check_output([exe, net], input=raw[:, :64].tobytes())
+        np.testing.assert_array_equal(np.frombuffer(out, "<i4"), expected)
 
     def test_launcher(self):
         blob = TinyNNUE(NNUEConfig(hidden=16, hybrid=True)).export_quantized()
