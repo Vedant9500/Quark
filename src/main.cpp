@@ -252,6 +252,35 @@ i32 main() {
 #endif
 
 #ifdef OB_MINI
+#ifdef QUARK_NNUE
+    // Compare search width with a cold table and fresh histories for each FEN.
+    if (argc > 2 && string(argv[1]) == "profile") {
+        stringstream limit(argv[2]);
+        i32 budget;
+        if (!(limit >> budget) || budget <= 0) return 1;
+        profile_limit = budget;
+        trace_branches = argc > 3 && string(argv[3]) == "branches";
+        static Thread worker;
+        string line;
+        while (getline(cin, line)) {
+            if (line == "") continue;
+            stringstream fen(line);
+            BOARD.from_fen(fen);
+            worker = {};
+            if (trace_branches) {
+                branch_count = 0;
+                memset(branch_nodes, 0, sizeof(branch_nodes));
+            }
+            memset(TTABLE, 0, 8ull << TT_BITS);
+            VISITED_COUNT = BEST_MOVE = STOP = 0;
+            TIME_START = now();
+            TIME_SOFT = TIME_LIMIT = UINT64_MAX;
+            worker.start(0, 60, TRUE);
+            profile_index++;
+        }
+        return 0;
+    }
+#endif
     // Bench
     if (argc > 1 && std::string(argv[1]) == "bench") {
         bench();

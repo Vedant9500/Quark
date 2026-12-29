@@ -22,7 +22,7 @@ def search(executable, tmp, *, reset=False):
     legal.update(("b1a3", "b1c3", "g1f3", "g1h3"))
     moves = [line.split()[1] for line in reply if line.startswith("bestmove ")]
     assert len(moves) == 2 and all(move in legal for move in moves), reply
-    if executable == "./quark-mini":
+    if executable in ("./quark-mini", "nnue/build/quark-mini-teacher"):
         # On a timeout the reported move must agree with the last completed PV.
         pv = None
         for line in reply:
@@ -39,7 +39,7 @@ def search(executable, tmp, *, reset=False):
     print(f"{executable} returned legal moves in both games")
 
 
-def check_mini(work):
+def check_mini(work, teacher=False):
     # Compile the bench variant directly so perft and fixed-depth search use
     # the same move generator, history and network as the launcher.
     net = work / "weights"
@@ -49,12 +49,16 @@ def check_mini(work):
                     "-o", evaluator], check=True)
     subprocess.run([evaluator, net], check=True)
     nodes = []
+    profiles = []
     for mode in ("native", "portable"):
         exe = work / ("mini-" + mode)
         flags = ["-march=native"] if mode == "native" else []
         if mode == "portable" and platform.machine() == "x86_64":
             flags = ["-march=x86-64"]
-        source = subprocess.check_output(["./mini", "nnue-bench", mode, "threats"])
+        args = ["./mini", "nnue-bench", mode, "threats"]
+        if teacher:
+            args.append("teacher")
+        source = subprocess.check_output(args)
         subprocess.run(["g++", "-O3", "-std=c++23", *flags,
                         "-include", "nnue/mini/mini_meta.h", "-include", "nnue/mini_eval.h",
                         "-xc++", "-o", exe, "-"], input=source, check=True)
@@ -70,7 +74,36 @@ def check_mini(work):
         assert count("perft", "3", "k3r3/8/8/8/1b6/8/8/4K3 w - - 0 1") == 263
         assert count("perft", "3", "8/3p4/8/k6R/8/8/8/K7 b - - 0 1") == 506
         nodes.append(count("bench"))
+        # Repeat the first position to catch history or hash leaking across FENs.
+        opening = Path("tests/openings.fen").read_text().splitlines()[0]
+        promotion = "7k/P7/8/8/8/8/1K6/8 w - - 0 1"
+        rows = subprocess.check_output(
+            [exe, "profile", "5000"], input=f"{opening}\n{promotion}\n{opening}\n",
+            env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
+        ).splitlines()
+        lines = [[], [], []]
+        for row in rows:
+            position, depth, total, score, move = row.split()
+            line = lines[int(position)]
+            assert int(depth) == len(line) + 1 and 0 < int(total) <= 5000, row
+            assert not line or int(total) > line[-1][0], row
+            line.append((int(total), int(score), move))
+        assert lines[0] and lines[0] == lines[2] and lines[1][0][2] == "a7a8q", lines
+        profiles.append(lines)
+        branches = subprocess.check_output(
+            [exe, "profile", "5000", "branches"], input=f"{opening}\n{promotion}\n{opening}\n",
+            env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
+        ).splitlines()
+        assert [line.split()[:5] for line in branches] == [row.split() for row in rows]
+        for row in branches:
+            position, depth, total, score, move, *pairs = row.split()
+            visits = dict(zip(pairs[::2], map(int, pairs[1::2]), strict=True))
+            assert len(visits) * 2 == len(pairs) and visits[move] > 0, row
+            assert sum(visits.values()) < int(total), row
+            if position == "1":
+                assert {"a7a8q", "a7a8n", "a7a8r", "a7a8b"} <= visits.keys(), row
     assert nodes[0] == nodes[1] > 0, nodes
+    assert profiles[0] == profiles[1], profiles
     print(f"Native and portable Mini passed perft and both searched {nodes[0]} nodes")
 
 
@@ -88,3 +121,6 @@ with tempfile.TemporaryDirectory() as directory:
     if "--mini" in sys.argv:
         search("./quark-mini", tmp, reset=True)
         check_mini(work)
+    if "--teacher" in sys.argv:
+        search("nnue/build/quark-mini-teacher", tmp, reset=True)
+        check_mini(work, teacher=True)

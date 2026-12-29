@@ -175,8 +175,13 @@ using HTable = i16[12][64];
 #define ASPIRATION 14
 #else
 #ifdef QUARK_NNUE
+#ifdef QUARK_TEACHER
+#define LMR_FACTOR .58
+#define LMR_BASE .78
+#else
 #define LMR_FACTOR .51
 #define LMR_BASE .72
+#endif
 #define LMR_MIN_DEPTH 1
 #define QUIET_BASE 3
 #define ASPIRATION 19

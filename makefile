@@ -56,6 +56,19 @@ mini:
 	fi
 	python3 nnue/pack_mini.py --net "$(MINI_NET)" --meta "$(MINI_META)" --out quark-mini --mode $(MINI_MODE)
 
+.PHONY: mini-bench mini-teacher
+mini-teacher: MINI_BENCH_OUT = nnue/build/quark-mini-teacher-bench
+mini-teacher: MINI_SEARCH = teacher
+mini-teacher: mini-bench
+	python3 nnue/pack_mini.py --teacher --net "$(MINI_NET)" --meta "$(MINI_META)" --out nnue/build/quark-mini-teacher --mode $(MINI_MODE)
+
+MINI_BENCH_OUT ?= quark-mini-bench
+mini-bench: minifier
+	mkdir -p nnue/build
+	./mini nnue-bench $(MINI_MODE) $$(grep -q '^#define NNUE_THREATS 1' "$(MINI_META)" && echo threats) $(MINI_SEARCH) | \
+	    g++ -std=c++23 -O3 -march=native $(OSFLAG) -include "$(MINI_META)" -include nnue/mini_eval.h -xc++ - -o $(MINI_BENCH_OUT)$(SUFFIX)
+	xz --format=lzma -dc "$(MINI_NET)" > nnue/build/mini-bench.raw
+
 tcec: minifier
 	./compress.sh quark-tcec tcec
 
@@ -91,7 +104,8 @@ clean:
 	@rm -f -- quark-nnue-pure$(SUFFIX)
 	@rm -f -- quark-tcec
 	@rm -f -- quark-nano-bench$(SUFFIX)
-	@rm -f -- quark-mini-bench$(SUFFIX)
+	@rm -f -- quark-mini-bench$(SUFFIX) nnue/build/mini-bench.raw
+	@rm -f -- nnue/build/quark-mini-teacher nnue/build/quark-mini-teacher-bench$(SUFFIX)
 	@rm -f -- $(BIN_X86_64_V1)
 	@rm -f -- $(BIN_X86_64_V2)
 	@rm -f -- $(BIN_X86_64_V3)

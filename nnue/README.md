@@ -20,6 +20,7 @@ run outside the repository without PyTorch, xz or an external weights file.
 | `make nnue` | `quark-nnue` | Full search with the average of hand and NNUE scores |
 | `make nnue-pure` | `quark-nnue-pure` | Full search with NNUE alone |
 | `make mini` | `quark-mini` | Compact search with bundled NNUE |
+| `make mini-teacher` | `nnue/build/quark-mini-teacher` | Experimental search fitted to Stockfish development branch counts |
 
 The full builds accept `NET=path` for another compressed network or the raw
 payload from `export.py --full-out`. The default `NNUE_FLAGS=-march=native`
@@ -36,6 +37,35 @@ Run `make check-nnue` with the exported weights. It compares incremental
 updates with a full refresh across special moves and null moves, exercises
 full UCI and runs the Python and packed mini tests. `make check` covers
 the HCE, Nano and bundled Mini targets.
+
+## Measuring Mini's search width
+
+Build the profiling binary from the repository root. The first command
+below also writes the uncompressed weights to `nnue/build/mini-bench.raw`.
+
+```sh
+make mini-bench
+python3 scripts/mini_depth.py
+python3 scripts/mini_depth.py --nodes 120000 --fens tests/openings.fen --stockfish /path/to/stockfish
+QUARK_NET=nnue/build/mini-bench.raw ./quark-mini-bench profile 120000 < tests/openings.fen
+```
+
+Use one nonterminal FEN per line. The last command prints the zero-based
+position index, completed depth, cumulative nodes, score and move. Each
+position starts with empty history and hash tables. The script reports
+how many positions reached each depth. It counts unfinished positions
+above the budget when calculating the median and leaves the median
+unavailable when half or more fall short. The optional Stockfish run
+uses one thread and 8 MiB of hash. It searches 1,000 nodes beyond the
+sample point to avoid counting the final interrupted iteration.
+Engines count nodes and extend or reduce lines differently, so use
+paired games to measure playing strength.
+
+For a per-move breakdown, append `branches` to the profile command.
+Each row then includes pairs of UCI moves and cumulative subtree node
+counts, with promotion choices tracked separately. See
+[Search tuning with Stockfish](search.md) to generate teacher traces,
+fit quiet move weights and compare them with Mini.
 
 ## Before training
 
@@ -124,6 +154,59 @@ Export checks the first 2,048 validation rows by default and chooses the
 smallest LZMA encoding. It writes `nnue/build/mini_net.bin` and
 `nnue/build/mini_meta.h`. Use `--full-out PATH` for the uncompressed row-major
 payload accepted by `nnue::load_file` in `mini_eval.h`.
+
+## Mini search width, December 29, 2026
+
+At non-root nodes with 3–10 plies remaining, Mini now spends one less
+ply on the remaining moves each time a non-mate score raises alpha
+without reaching beta. The transposition table records the reduced
+depth. This leaves the root search and the NNUE weights unchanged.
+
+I used 96 openings for tuning, then measured 128 more from entries
+32001–32128 of `8moves_v3.pgn`. Each position had a 120,000-node budget.
+
+| Engine | Mean completed depth | Median nodes to depth 12 | Reached depth 14 |
+| --- | ---: | ---: | ---: |
+| Mini at `402b32d` | 12.99 | 60,802 | 32/128 |
+| Mini with the reduction | 13.60 | 40,603 | 68/128 |
+| Stockfish 19 | 14.94 | 28,967 | 118/128 |
+
+The reduction reached depth 12 more cheaply on 109 of 128 openings.
+At the node limit, it finished deeper on 67 positions, at the same
+depth on 56 and shallower on five.
+
+On 1,000 separate Lichess puzzles, the first move matched the solution
+in 792, 873 and 904 positions at 5,000, 15,000 and 30,000 nodes, respectively.
+The previous Mini got 796, 865 and 908. This sample used puzzles rated
+1900–2600 with at least 50 plays and three legal replies, excluding
+mate in one and the 640 tuning puzzles.
+
+Against `402b32d`, the change scored 116 wins, 282 draws and 102 losses
+at 1+0.01 (+9.73 ±19.55 Elo). Fastchess used entries 29501–29750 with
+both colors, eight concurrent games and the same hardware as below.
+The interval includes zero. A more aggressive search that also tightened
+pruning margins and increased late move reductions scored 132 wins,
+404 draws and 164 losses at the same clock (−15.89 ±16.24 Elo).
+Updating quiet history from the change in static evaluation improved
+the 30,000-node puzzle result to 920/1,000 when combined with the
+reduction, but lost to `402b32d` by 34.28 ±18.76 Elo over 600 games.
+Combining that history update with more aggressive pruning reached
+15.26 plies on average but scored 193.5/400 (−11.30 ±22.52 Elo).
+I kept only the in-window reduction.
+
+The 31,455-byte working build scored **374/500 (74.80%, +189.00 ±28.32 Elo)**
+against the original December 27 Mini, with 298 wins, 152 draws and
+50 losses. Both used the local forced-mate stop. The match used entries
+31001–31250, both colors at 1+0.01 and eight concurrent games. Some tests
+shared the CPU. The pair counts were 3, 18, 51, 84 and 94. Assuming
+independent opening pairs, the one-sided 95% Hoeffding upper bound is
+`0.748 + sqrt(log(20) / 500) ≈ 0.825405`, or +269.85 Elo. This falls
+short of the +340 target for this build and clock. It leaves the
+strength of other 32 KiB designs open.
+
+The clean 31,443-byte build and the working build matched on all 1,741
+completed iterations in the 128-position sample. Native and portable
+Mini both searched 2,536,451 nodes on the fixed-depth benchmark.
 
 ## Mini evaluation speed and matches, December 29, 2026
 

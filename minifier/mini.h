@@ -369,7 +369,7 @@ inline std::string get_name(size_t index, bool nano)
 
 // Select the target before tokenization. A disabled outer branch must stay
 // disabled across nested #else directives (e.g. OB around the BMI2 code).
-inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool threats)
+inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool threats, bool teacher)
 {
     std::set<std::string> enabled;
     if (nano) enabled.insert("QUARK_NANO");
@@ -377,6 +377,7 @@ inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool
     if (pext) enabled.insert("QUARK_PEXT");
     if (bench) enabled.insert("OB_MINI");
     if (threats) enabled.insert("QUARK_THREATS");
+    if (teacher) enabled.insert("QUARK_TEACHER");
     if (nnue) {
         enabled.insert("QUARK_NNUE");
         enabled.insert("OB_TABLES");

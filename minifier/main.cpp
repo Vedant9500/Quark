@@ -53,7 +53,8 @@ int main(int argc, char *argv[])
     pext = !is_tcec && mode != "portable" && __builtin_cpu_supports("bmi2");
 #endif
     bool threats = is_nnue && argc > 3 && std::string_view(argv[3]) == "threats";
-    auto str = get_unified(is_nnue, nano, pext, is_bench, threats);
+    bool teacher = threats && argc > 4 && std::string_view(argv[4]) == "teacher";
+    auto str = get_unified(is_nnue, nano, pext, is_bench, threats, teacher);
 
     // Replace scores
     str = get_replaced_scores(str);

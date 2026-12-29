@@ -10,8 +10,13 @@
 #ifdef QUARK_NNUE
 #define PAWN_CORR_DIV 139
 #define CONT_CORR_DIV 162
+#ifdef QUARK_TEACHER
+#define RFP_MARGIN 69
+#define RFP_IMPROVING 50
+#else
 #define RFP_MARGIN 82
 #define RFP_IMPROVING 43
+#endif
 #define NMP_MARGIN 40
 #define FUTILITY_MARGIN 45
 #define FUTILITY_HISTORY_DIV 24
@@ -80,6 +85,22 @@ alignas(64) atomic<u64> HELPER_NODES;
 #include "movepicker.h"
 #endif
 
+#ifdef QUARK_NNUE
+#ifdef OB_MINI
+// Bench only. Zero leaves the timed engine and fixed-depth bench unchanged.
+u64 profile_limit, profile_index;
+// Keep promotion choices separate, unlike the small time-management table.
+u64 branch_nodes[5 * 4096];
+i32 trace_branches, branch_moves[MAX_MOVE], branch_count;
+
+void print_move(i32 m) {
+    cout << char(97 + move_from(m) % 8) << char(49 + move_from(m) / 8)
+         << char(97 + move_to(m) % 8) << char(49 + move_to(m) / 8);
+    if (move_promo(m)) cout << " nbrq"[move_promo(m)];
+}
+#endif
+#endif
+
 // Search thread
 struct Thread {
 #ifdef OB_NNUE
@@ -137,6 +158,14 @@ struct Thread {
             else if (time_up(LIMITS.hard)) STOP = true;
         }
 #else
+#ifdef QUARK_NNUE
+#ifdef OB_MINI
+        if (profile_limit && nodes >= profile_limit) {
+            STOP = TRUE;
+            return DRAW;
+        }
+#endif
+#endif
         if (!(++nodes & 4095) && now() > TIME_LIMIT)
             STOP++;
 #endif
@@ -328,6 +357,17 @@ struct Thread {
         auto history = [&](i32 move) -> i16& {
             return qhist[board.stm][danger >> move_from(move) & 1][danger >> move_to(move) & 1][move & 4095];
         };
+#ifdef QUARK_TEACHER
+        // Log weights from scripts/mini_fit_tree.py, scaled by 1000. Use the
+        // existing attack map. The mask covers files c-f on ranks 3-6.
+        auto policy = [&](i32 move) {
+            i32 from = move_from(move), to = move_to(move), type = board.board[from] / 2;
+            return 400 * i32(0x3c3c3c3c0000ull >> to & 1) +
+                (type == PAWN ? 940 * ((to ^ (56 * board.stm)) >= 40) :
+                 1084 * i32(danger >> from & 1) - 1328 * i32(danger >> to & 1) +
+                 2119 * (type == KING && abs(to - from) == 2));
+        };
+#endif
         // Checked nodes skip evaluation and still need the map.
 #ifdef QUARK_THREATS
         if (depth && board.checkers) {
@@ -370,7 +410,11 @@ struct Thread {
                     (14 * history(move) +
                      10 * stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
                      17 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
-                     26 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)]) / 10 :
+                     26 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)]) / 10
+#ifdef QUARK_TEACHER
+                    + policy(move)
+#endif
+                    :
 #else
                     // Quiet history
                     qhist[board.stm][move & 4095] +
@@ -562,7 +606,17 @@ struct Thread {
                     // Noisy tt move
                     (tt.move && !board.quiet(tt.move)) +
                     // Cutoff count
-                    (cutoff_count[ply + 1] > 3);
+                    (cutoff_count[ply + 1] > 3)
+#ifdef QUARK_TEACHER
+                    + (is_quiet && !pvnode && !is_improving && depth >= 4 &&
+                       move_scores[i] < 0 && !board.checkers && !child.checkers)
+#endif
+                    ;
+#ifdef QUARK_TEACHER
+                // Keep a normal search ply for captures and promising checks or PV moves.
+                if (!is_quiet || ((is_pv || child.checkers) && move_scores[i] >= 0))
+                    reduction = min(reduction, depth_next - 1);
+#endif
 
                 if (reduction > 0) {
                     score = -search(child, -alpha - 1, -alpha, ply + 1, depth_next - reduction);
@@ -603,6 +657,14 @@ struct Thread {
             if (!ply)
 #endif
                 nodes_table[move & 4095] += nodes - nodes_start;
+#ifdef QUARK_NNUE
+#ifdef OB_MINI
+            if (trace_branches && !ply) {
+                if (!branch_nodes[move]) branch_moves[branch_count++] = move;
+                branch_nodes[move] += nodes - nodes_start;
+            }
+#endif
+#endif
 
             // Update score
             if (score > best)
@@ -622,6 +684,12 @@ struct Thread {
 #else
                 if (!ply)
                     BEST_MOVE = move;
+#ifdef QUARK_NNUE
+                // Each improvement inside the window trims one ply from
+                // the remaining alternatives and the depth stored in the TT.
+                else if (depth >= 3 && depth <= 10 && score < beta && abs(score) < WIN)
+                    depth--;
+#endif
 #endif
             }
 
@@ -809,6 +877,20 @@ struct Thread {
 #ifdef QUARK_NNUE
             stable_moves = completed_move == BEST_MOVE ? stable_moves + 1 : 0;
             completed_move = BEST_MOVE;
+#ifdef OB_MINI
+            if (profile_limit) {
+                // Emit only completed iterations, including aspiration retries in nodes.
+                cout << profile_index << " " << depth << " " << nodes << " " << score << " ";
+                print_move(BEST_MOVE);
+                if (trace_branches)
+                    for (i32 k = 0; k < branch_count; k++) {
+                        cout << " ";
+                        print_move(branch_moves[k]);
+                        cout << " " << branch_nodes[branch_moves[k]];
+                    }
+                cout << '\n';
+            }
+#endif
 #endif
             // Print info
 #ifdef OB

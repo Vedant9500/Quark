@@ -13,11 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 LIMIT_BYTES = 32_768
 
 
-def engine_source(mode: str = "native", *, threats: bool = False) -> bytes:
+def engine_source(mode: str = "native", *, threats: bool = False, teacher: bool = False) -> bytes:
     subprocess.run(["make", "minifier"], cwd=ROOT, check=True)
     args = ["./mini", "nnue", mode]
     if threats:
         args.append("threats")
+    if teacher:
+        args.append("teacher")
     return subprocess.check_output(args, cwd=ROOT)
 
 
@@ -157,6 +159,7 @@ def main():
     ap.add_argument("--net", required=True, type=Path)
     ap.add_argument("--meta", required=True, type=Path)
     ap.add_argument("--mode", choices=("native", "portable"), default="native")
+    ap.add_argument("--teacher", action="store_true", help="Experimental search fitted to Stockfish traces")
     ap.add_argument("--src", type=Path, help="Self-contained custom C++ source using QUARK_NET")
     ap.add_argument("--out", type=Path, default=Path("quark-mini"))
     ap.add_argument("--limit", type=int, default=LIMIT_BYTES)
@@ -164,7 +167,10 @@ def main():
 
     net = args.net.read_bytes()
     meta = args.meta.read_text()
-    source = args.src.read_bytes() if args.src else engine_source(args.mode, threats=uses_threats(meta))
+    if args.teacher and (args.src or not uses_threats(meta)):
+        ap.error("--teacher requires the standard Mini source and a threat network")
+    source = args.src.read_bytes() if args.src else engine_source(
+        args.mode, threats=uses_threats(meta), teacher=args.teacher)
     blob, launcher, code = pack(net, meta, source, custom=bool(args.src))
     total = len(blob)
     print(f"launcher={launcher} B + src_xz={code} B + net_xz={len(net)} B = {total:,} B (limit {args.limit:,} B)")
