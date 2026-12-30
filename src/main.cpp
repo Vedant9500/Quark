@@ -392,7 +392,7 @@ i32 main() {
             }
             STOP = FALSE;
             TIME_START = now();
-            TIME_SOFT = remaining / 31 + increment * 3 / 5;
+            TIME_SOFT = remaining / 16 + increment * 9 / 10;
             TIME_LIMIT = TIME_START + min(remaining * 2 / 5, TIME_SOFT * 9 / 2);
             engine.start(0);
 #else

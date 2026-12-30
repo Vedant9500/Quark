@@ -326,6 +326,18 @@ def main():
     ap.add_argument("--ext-reg", type=float, default=0.0)
     ap.add_argument("--av-mult", type=int, default=1)
     ap.add_argument("--av-only", action="store_true")
+    ap.add_argument("--extra-av-dir", type=Path, default=None)
+    ap.add_argument("--extra-ltb-dir", type=Path, default=None)
+    ap.add_argument("--ltb-mult", type=int, default=1)
+    ap.add_argument("--no-old-av", action="store_true")
+    ap.add_argument("--val-fresh", type=Path, default=None)
+    ap.add_argument("--val-ltb", type=Path, default=None)
+    ap.add_argument("--loss-pow", type=float, default=2.0)
+    ap.add_argument("--cp-max", type=int, default=0, help="optional |cp| <= cp_max training filter")
+    ap.add_argument("--scale-cp", type=float, default=400.0)
+    ap.add_argument("--eval-every", type=int, default=19)
+    ap.add_argument("--select-on", choices=("auto", "all", "fresh", "blend"), default="auto")
+    ap.add_argument("--hf-sample", type=int, default=0, help="optional max number of HF shards to mix in")
     ap.add_argument("--wake-bias", type=float, default=0.0)
     ap.add_argument("--ema", type=float, default=0.9995)
     ap.add_argument("--out-dir", type=Path, required=True)
@@ -339,7 +351,7 @@ def main():
     torch.manual_seed(42); np.random.seed(42)
 
     base = load_mininet(args.base)
-    model = WarmNNUE(base, args.hidden, args.ext_div, args.num_threats, args.buckets).to(device)
+    model = WarmNNUE(base, args.hidden, args.ext_div, args.num_threats, args.buckets, scale_cp=args.scale_cp).to(device)
     if args.hidden > base["h"] and args.wake_bias > 0:
         with torch.no_grad():
             model.ft_bias[base["h"]:].fill_(args.wake_bias)
@@ -350,16 +362,33 @@ def main():
     e16d = args.ext16_dir if args.num_threats == 48 else None
     vhf = load_part_ext16(tg.VAL_DIR / "val_hf.part", e16d)
     vav = load_part_ext16(tg.VAL_DIR / "val_av.part", e16d)
+    vfresh = load_part_ext16(args.val_fresh, None) if args.val_fresh else None
+    vltb = load_part_ext16(args.val_ltb, None) if args.val_ltb else None
     vall = tuple(np.concatenate([vhf[i], vav[i]], 0) for i in range(4))
 
     m0_hf, a0_hf = eval_val(model, vhf, flip_t, kb_t, device)
     m0_av, a0_av = eval_val(model, vav, flip_t, kb_t, device)
     m0_all, a0_all = eval_val(model, vall, flip_t, kb_t, device)
-    print(f"STEP0: ALL={m0_all:.6f} ({a0_all:.3f}) | HF={m0_hf:.6f} ({a0_hf:.3f}) | AV={m0_av:.6f} ({a0_av:.3f})", flush=True)
+    fmsg = ""
+    if vfresh is not None:
+        m0_fr, a0_fr = eval_val(model, vfresh, flip_t, kb_t, device)
+        fmsg += f" | FRESH={m0_fr:.6f} ({a0_fr:.3f})"
+    if vltb is not None:
+        m0_lt, a0_lt = eval_val(model, vltb, flip_t, kb_t, device)
+        fmsg += f" | LTBC={m0_lt:.6f} ({a0_lt:.3f})"
+    print(f"STEP0: ALL={m0_all:.6f} ({a0_all:.3f}) | HF={m0_hf:.6f} ({a0_hf:.3f}) | AV={m0_av:.6f} ({a0_av:.3f}){fmsg}", flush=True)
 
     hf_parts = [] if args.av_only else sorted(tg.DATA_DIR.glob("hf_*.part"))
-    av_parts = sorted(tg.DATA_DIR.glob("av_*.part")) * args.av_mult
-    parts = hf_parts + av_parts
+    if args.hf_sample > 0 and hf_parts:
+        hf_parts = hf_parts[: args.hf_sample]
+    av_parts = [] if args.no_old_av else (sorted(tg.DATA_DIR.glob("av_*.part")) * args.av_mult)
+    if args.extra_av_dir is not None:
+        av_parts = av_parts + [p for p in sorted(args.extra_av_dir.glob("*.part")) if not p.name.startswith("val_")]
+    ltb_parts = []
+    if args.extra_ltb_dir is not None:
+        ltb_parts = [p for p in sorted(args.extra_ltb_dir.glob("*.part")) if not p.name.startswith("val_")] * args.ltb_mult
+    parts = hf_parts + av_parts + ltb_parts
+    print(f"SHARDS: hf={len(hf_parts)} av={len(av_parts)} ltb={len(ltb_parts)} total={len(parts)} loss_pow={args.loss_pow} cp_max={args.cp_max}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     total_steps = args.epochs * len(parts) * (1_140_000 // args.batch)
     step = 0
@@ -371,6 +400,9 @@ def main():
         perm = np.random.default_rng(ep + 7).permutation(len(parts))
         for pi_i, pi in enumerate(perm):
             cp, n, sq, f48 = load_part_ext16(parts[pi], e16d)
+            if args.cp_max > 0:
+                keep = np.abs(cp) <= args.cp_max
+                cp = cp[keep]; n = n[keep]; sq = sq[keep]; f48 = f48[keep]
             order = np.random.default_rng(ep * 1000 + pi).permutation(len(cp))
             M = len(cp)
             for off in range(0, M - args.batch + 1, args.batch):
@@ -388,8 +420,14 @@ def main():
                     pg["lr"] = lr
                 opt.zero_grad(set_to_none=True)
                 pred = model(wi, bi, ob, tw, tb)
-                mse = ((torch.sigmoid(pred) - torch.sigmoid(cp_t / model.scale_cp)) ** 2).mean()
-                loss = mse + model.reg_loss(args.tv_reg, args.l1_reg, args.l1w_reg, args.ext_reg)
+                diff = (torch.sigmoid(pred) - torch.sigmoid(cp_t / model.scale_cp)).abs()
+                if args.loss_pow == 2.0:
+                    data_loss = diff.square().mean()
+                else:
+                    # Match gradient scale to MSE at |err|=0.05 so reg weights transfer cleanly.
+                    c_norm = (2.0 / args.loss_pow) * (0.05 ** (2.0 - args.loss_pow))
+                    data_loss = c_norm * diff.clamp_min(1e-12).pow(args.loss_pow).mean()
+                loss = data_loss + model.reg_loss(args.tv_reg, args.l1_reg, args.l1w_reg, args.ext_reg)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                 opt.step()
@@ -399,7 +437,7 @@ def main():
                             continue
                         ema_sd[k].mul_(args.ema).add_(v, alpha=1.0 - args.ema)
                 step += 1
-            if (pi_i + 1) % 19 == 0 or (pi_i + 1) == len(parts):
+            if (pi_i + 1) % args.eval_every == 0 or (pi_i + 1) == len(parts):
                 bak = {k: v.detach().clone() for k, v in model.state_dict().items()}
                 model.load_state_dict(ema_sd)
                 vm_all, va_all = eval_val(model, vall, flip_t, kb_t, device)
@@ -411,8 +449,26 @@ def main():
                     "hf": round(vm_hf, 6), "av": round(vm_av, 6),
                     "s": round(time.time() - t0, 1),
                 }
-                if vm_all < best_mse:
-                    best_mse = vm_all
+                vm_fr = vm_lt = None
+                if vfresh is not None:
+                    vm_fr, va_fr = eval_val(model, vfresh, flip_t, kb_t, device)
+                    rec["fresh"] = round(vm_fr, 6)
+                    rec["fmae"] = round(va_fr, 3)
+                if vltb is not None:
+                    vm_lt, va_lt = eval_val(model, vltb, flip_t, kb_t, device)
+                    rec["ltbc"] = round(vm_lt, 6)
+                    rec["lmae"] = round(va_lt, 3)
+                sel = args.select_on
+                if sel == "auto":
+                    sel = "fresh" if vm_fr is not None else "all"
+                if sel == "fresh" and vm_fr is not None:
+                    score_key = vm_fr
+                elif sel == "blend" and vm_fr is not None and vm_lt is not None:
+                    score_key = 0.7 * vm_fr + 0.3 * vm_lt
+                else:
+                    score_key = vm_all
+                if score_key < best_mse:
+                    best_mse = score_key
                     best_sd = {k: v.detach().cpu().clone() for k, v in ema_sd.items()}
                     rec["best"] = True
                 print(json.dumps(rec), flush=True)
@@ -427,7 +483,14 @@ def main():
     vm_hf, va_hf = eval_val(model, vhf, flip_t, kb_t, device)
     vm_av, va_av = eval_val(model, vav, flip_t, kb_t, device)
     vm_all, va_all = eval_val(model, vall, flip_t, kb_t, device)
-    print(f"BEST: ALL={vm_all:.6f} ({va_all:.3f}) | HF={vm_hf:.6f} ({va_hf:.3f}) | AV={vm_av:.6f} ({va_av:.3f})", flush=True)
+    bmsg = ""
+    if vfresh is not None:
+        bf, bfa = eval_val(model, vfresh, flip_t, kb_t, device)
+        bmsg += f" | FRESH={bf:.6f} ({bfa:.3f})"
+    if vltb is not None:
+        bl, bla = eval_val(model, vltb, flip_t, kb_t, device)
+        bmsg += f" | LTBC={bl:.6f} ({bla:.3f})"
+    print(f"BEST: ALL={vm_all:.6f} ({va_all:.3f}) | HF={vm_hf:.6f} ({va_hf:.3f}) | AV={vm_av:.6f} ({va_av:.3f}){bmsg}", flush=True)
 
 
 if __name__ == "__main__":

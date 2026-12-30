@@ -927,7 +927,7 @@ struct Thread {
 #ifdef QUARK_NNUE
         nodes = 0;
         memset(nodes_table, 0, sizeof(nodes_table));
-        i32 completed_move = 0, stable_moves = 0, previous_score = 0;
+        i32 completed_move = 0, stable_moves = 0;
 #endif
 #ifdef QUARK_NANO
         // Only histories carry over between searches. The clock and root
@@ -1039,12 +1039,11 @@ struct Thread {
                        97 + move_to(BEST_MOVE) % 8, 49 + move_to(BEST_MOVE) / 8,
                        " nbrq"[move_promo(BEST_MOVE)]);
 #ifdef QUARK_NNUE
-            // Allow more time after a score drop and less on a stable move.
+            // Spend less on a stable move; node-effort fraction handles tension without noisy score-drop spikes.
             if (now() > TIME_START + TIME_SOFT * (2.1 - 1.4 * nodes_table[BEST_MOVE & 4095] / nodes) *
-                (1.18 - .105 * min(stable_moves, 5)) * clamp(1.0 + (previous_score - score) * .009, .72, 1.7) ||
+                (1.18 - .105 * min(stable_moves, 5)) ||
                 (score >= WIN && depth >= INF - score + 4))
                 STOP++;
-            previous_score = score;
 #else
             if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes) ||
                 (score >= WIN && depth >= INF - score + 4))

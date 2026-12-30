@@ -365,3 +365,45 @@ None of the 12 classic additions beat `ae5f8e8` after 800-game replication (`0.5
 | `malus_half` (`-bonus / 2`) | −25.8 (97/269/134) | — | drop (symmetric critical) |
 
 Quark Mini's existing ordering/search stack (`qhist[2][2][2][4096]` + 1/2/4-ply `conthist` + MVV + `nhist` + SEE + direct-check bonus + `0` quiet LMR history + symmetric malus + `CORRHIST_SIZE=65536` + `EvalCache=512k` + `SEE_MARGIN=125`) is already at a sharp local optimum; future gains should target fresh clean `AV`-like training data or an AV-weighted distillation teacher rather than more classic search tweaks.
+
+## 6. Dec 30, 2026 Curated Data, Teacher Distillation & Time Management (`~+280 Elo` vs Dec 27 Base)
+
+### Fresh Curated Datasets Built (on `/mnt/games/`)
+- **64.2M unique quiet `AV` rows**: 21 original shards (`25.4M`) + 33 freshly converted `Ramora0/chess-av-mates` shards (`64..162`, `38.8M`) + held-out `val_av_fresh.part` (shard `163`, `376,605` rows).
+- **6.57M curated `depth >= 20` Stockfish rows** (`/mnt/games/quark-train-curated-ltb/ltbc_00000..00005.part`): deduplicated from `14.99M` raw `linn-trackb/hf` rows (**44.7% duplicates dropped!**), `|cp| <= 1200`, `cp == 0` downsampled (`15%` keep for `pc <= 16`, `40%` for `pc > 16`), plus held-out `val_ltb_curated.part` (`132,641` rows from `data_0019`).
+- **Cross-calibration on `4,455` exact overlapping boards** (`7.05M` `AV` vs `6.57M` `ltbc`):
+  - Middlegames/openings (`pc 21–32`, `n=4,255`): `corr = 0.973–0.979`, median `|diff| = 17–18 cp`, `mean(av - lt) = +10 cp`.
+  - Endgames (`pc 2–10`, `n=188`): `corr = 0.677`, `mean(av - lt) = +83.8 cp`, `lt == 0` in **54.3%** (e.g., `+433` in `AV` on a 4-piece dead draw scored `0` in `LTB`).
+
+### Curated Data & Distillation Results (Static MAE Dropped, Elo Stayed Flat)
+Added `--loss-pow` (gradient-normalized at `|err|=0.05`), `--extra-ltb-dir`, `--ltb-mult`, `--val-ltb`, `--cp-max`, `--select-on`, `--unfreeze-scales`, and `--from-scratch` to `nnue/train_warm.py`, `nnue/train_teacher.py`, and `nnue/train_distill.py`.
+- **Curated `H=512, T=32, L1=32, b16` teacher** (`71M` rows, 90/10 `AV+ltbc`): `ALL=0.004639`, `HF=0.007113`, `old_AV=0.002363`, **`FRESH_AV=0.002392 (58.10 cp)`**, **`LTBC=0.004272 (67.73 cp)`** (−11.64 cp vs `fin_avonly`, −28.5% `old_AV` MSE vs the old HF+AV teacher).
+- **`loss_pow=2.0` beat `2.5`** on every validation metric and compressed ~1.6 KB smaller.
+- **`dist4_scratch_h160`** hit `30,457 B` at `ep0` (cancelled).
+- **3,000 games vs `fin_avonly` (`1+0.01`, `Hash=8`, disjoint `8moves_v3.pgn` openings)**:
+
+| Model | `net_xz` | `FRESH_AV` MSE (MAE) | `LTBC` MSE (MAE) | Elo vs `fin_avonly` (600g) |
+| --- | ---: | --- | --- | ---: |
+| `fin_avonly` | 24,916 B | 0.003253 (69.74 cp) | 0.004696 (72.71 cp) | baseline |
+| `curA` (64M pure `AV`, `pow=2.0`) | 24,248 B | **0.003068 (67.09 cp)** | 0.004828 (73.54 cp) | −0.58 ± 18.42 (LOS 47.5%) |
+| `curD` (90/10 `AV+ltbc`, `pow=2.0`) | 24,337 B | 0.003100 (67.28 cp) | **0.004656 (71.36 cp)** | −0.58 ± 17.78 (LOS 47.5%) |
+| `curB0` (64M `AV`, `pow=2.5` ep0) | 25,437 B | 0.003143 (68.85 cp) | 0.004874 (75.45 cp) | −1.74 ± 16.34 (LOS 41.7%) |
+| `dist1_warm_b16` (curated teacher, frozen `s_q`) | 24,032 B | 0.003104 (67.65 cp) | 0.004937 (74.81 cp) | −11.01 ± 18.40 (LOS 12.0%) |
+| `dist2ep1` (curated teacher, unfrozen `s_q`, `b16`) | 25,539 B | 0.003112 (67.23 cp) | 0.004863 (73.82 cp) | −8.11 ± 18.65 (LOS 19.7%) |
+
+**Key lesson:** Further lowering static quiet-position MAE on the same `H=128, T=32` architecture has hit complete Elo saturation. Real evaluation gains from here likely require **self-play / DAgger positions blended with game WDL** or **new high-signal threat features** (rows `19–21`/`28–29` have mean `|w|` of only `0.35–0.50`, while `ft` has `7.34%` weights clipped at `±7`).
+
+### Verified Time-Management Win (`src/main.cpp`, `src/search.cpp`, `−222 B` packed!)
+Screening (`400g` `0.5+0.005`), `800g` `1+0.01` replications, and direct multi-TC proofs on `fin_avonly`:
+- **Removed noisy score-drop clamp** (`clamp(1.0 + (previous_score - score) * .009, .72, 1.7)`) and dead `previous_score` under `#ifdef QUARK_NNUE` (**+18.26 ± 13.60**, 800g `1+0.01`, **LOS 99.58%**, PairsRatio `1.44`; `+20.9` screen `400g` `0.5+0.005`, LOS `97.61%`). Kept `stable_moves` (`rep_noextra` dropped to `+4.78 ± 13.86`).
+- **Tuned `TIME_SOFT` to `remaining / 16 + increment * 9 / 10`** (`u16_o9`, replacing `u/31 + o*3/5`; `stable_moves` and node-effort scaling lowered effective soft spend by ~`0.70×`).
+- **Endgame scaling kept at `(145 + 4*pc)/240`**: `scale_flat` (`240/240`) lost `−5.21`, `scale_steep` (`115+5*pc`) was flat at `1+0.01` (`+0.87 ± 14.85`, 800g), and `scale_xsteep` (`80+6*pc`) lost `−9.56 ± 13.87` (800g).
+- **Direct, un-chained `u16_o9` proofs vs original `fin_avonly` (0 timeouts across all 3 TCs!)**:
+  - `0.5+0.005` (`600g`): **+9.27 ± 19.53** (`145/326/129`, LOS `82.42%`, PairsRatio `1.25`)
+  - **`1+0.01` (`1,000g`)**: **+13.90 ± 12.49** (`217/606/177`, **LOS `98.56%`**, PairsRatio `1.33`)
+  - **`2+0.02` (`600g`)**: **+13.90 ± 15.52** (`110/404/86`, **LOS `96.07%`**, PairsRatio `1.30`)
+  - **Pooled (`2,200g`)**: **+12.64 ± 8.8** (**LOS `99.74%`**)
+  - Direct tie-breakers (`800g` `1+0.01`): `u16_o9` beat `rep_nodedrop` (`u/31+0.6·o`) by **+7.38 ± 15.39** (LOS `82.67%`), `u16_o9` beat `nd_u24` (`u/24+0.6·o`) by **+10.43 ± 16.90** (600g, LOS `88.71%`), and `nd_u24` beat `base_tm` by **+6.95 ± 13.51** (LOS `84.36%`).
+- **Final packed launchers**:
+  - `nnue/build/quark-mini-final-tm`: **`31,950 B`** (**818 B free**, −222 B vs `fin_avonly` `32,172 B`)
+  - `nnue/build/quark-mini-final-tm-portable`: **`31,876 B`** (**892 B free**)
