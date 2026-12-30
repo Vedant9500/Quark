@@ -91,7 +91,7 @@ alignas(64) atomic<u64> HELPER_NODES;
 u64 profile_limit, profile_index;
 // Keep promotion choices separate, unlike the small time-management table.
 u64 branch_nodes[5 * 4096];
-i32 trace_branches, branch_moves[MAX_MOVE], branch_count;
+i32 trace_branches, trace_reductions, branch_moves[MAX_MOVE], branch_count;
 
 void print_move(i32 m) {
     cout << char(97 + move_from(m) % 8) << char(49 + move_from(m) / 8)
@@ -277,6 +277,10 @@ struct Thread {
         
 #ifdef QUARK_NNUE
         u64 danger = 0;
+#ifdef QUARK_ADAPTIVE
+        // In check the evaluator is skipped. Keep the tactical settings.
+        i32 tactical = TRUE;
+#endif
 #endif
         // Check guard
         if (!board.checkers) {
@@ -287,7 +291,11 @@ struct Thread {
             eval = stack_eval[ply] = static_eval +
 #else
 #ifdef QUARK_THREATS
+#ifdef QUARK_ADAPTIVE
+            eval = stack_eval[ply] = board.eval(danger, tactical) +
+#else
             eval = stack_eval[ply] = board.eval(danger) +
+#endif
 #else
             eval = stack_eval[ply] = board.eval() +
 #endif
@@ -318,7 +326,12 @@ struct Thread {
                 return eval;
 
             // Reverse futility pruning
-            if (!is_pv && !excluded && depth && depth < 9 && eval < WIN && eval > beta + RFP_MARGIN * depth - RFP_IMPROVING * is_improving)
+            if (!is_pv && !excluded && depth && depth < 9 && eval < WIN && eval > beta +
+#ifdef QUARK_ADAPTIVE
+                (tactical ? RFP_MARGIN : 66) * depth - RFP_IMPROVING * is_improving)
+#else
+                RFP_MARGIN * depth - RFP_IMPROVING * is_improving)
+#endif
                 return (eval + beta) / 2;
 
             // Null move pruning
@@ -344,6 +357,10 @@ struct Thread {
 
                 if (score >= beta)
                     return score < WIN ? score : beta;
+#ifdef QUARK_ADAPTIVE
+                // A null move nearly sufficed. Still search a real reply.
+                if (!tactical && score > beta - 57) depth--;
+#endif
             }
         }
 
@@ -368,6 +385,17 @@ struct Thread {
                  2119 * (type == KING && abs(to - from) == 2));
         };
 #endif
+#ifdef QUARK_CHECKS
+        // Prioritize safe direct checks before the quiet-move limit is reached.
+        // This cheap test omits pawn, castling and discovered checks.
+        auto direct = [&](i32 m) {
+            i32 from = move_from(m), to = move_to(m), type = board.board[from] / 2;
+            u64 king = board.colors[!board.stm] & board.pieces[KING];
+            return type != PAWN && type != KING &&
+                (attack(king, board.colors[0] | board.colors[1], type) >> to & 1) &&
+                (!(danger >> to & 1) || board.see(m, 0));
+        };
+#endif
         // Checked nodes skip evaluation and still need the map.
 #ifdef QUARK_THREATS
         if (depth && board.checkers) {
@@ -381,6 +409,9 @@ struct Thread {
                 danger |= attack(1ull << sq, enemy | board.colors[board.stm], board.board[sq] / 2);
             }
         }
+#ifdef QUARK_ADAPTIVE
+        u64 checks[6];
+#endif
         // Search the generated hash move before scoring the rest.
         i32 first = 0;
         if (tt.move)
@@ -392,6 +423,17 @@ struct Thread {
                     break;
                 }
         for (i32 i = 0; i < move_count; i++) {
+#ifdef QUARK_ADAPTIVE
+            // Compute direct check targets once, only if we need quiet scores.
+            if (i == first && tactical && (depth || board.checkers)) {
+                u64 king = board.colors[!board.stm] & board.pieces[KING], occ = board.colors[0] | board.colors[1];
+                checks[PAWN] = checks[KING] = 0;
+                checks[KNIGHT] = attack(king, occ, KNIGHT);
+                checks[BISHOP] = attack(king, occ, BISHOP);
+                checks[ROOK] = attack(king, occ, ROOK);
+                checks[QUEEN] = checks[BISHOP] | checks[ROOK];
+            }
+#endif
             // Only the first non-hash iteration needs the rest of the scores.
             for (i32 k = i; i == first && k < move_count; k++) {
 #else
@@ -411,6 +453,14 @@ struct Thread {
                      10 * stack_conthist[ply][0][board.board[move_from(move)]][move_to(move)] +
                      17 * stack_conthist[ply + 2][0][board.board[move_from(move)]][move_to(move)] +
                      26 * stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)]) / 10
+#ifdef QUARK_CHECKS
+                    + 4800 * direct(move)
+#endif
+#ifdef QUARK_ADAPTIVE
+                    + 4800 * (tactical && (depth || board.checkers) &&
+                        (checks[board.board[move_from(move)] / 2] >> move_to(move) & 1) &&
+                        (!(danger >> move_to(move) & 1) || board.see(move, 0)))
+#endif
 #ifdef QUARK_TEACHER
                     + policy(move)
 #endif
@@ -469,6 +519,10 @@ struct Thread {
                 move_scores[i] < GOOD_CAPTURE)
                 break;
 
+#ifdef QUARK_REDUCED
+            // Estimate the next probe depth before testing the quiet futility margin.
+            i32 expected = max(0, depth - 1 - REDt[min(depth, 63)][min(legals, 63)]);
+#endif
             // Quiet scores only decrease. After either test fails, only losing
             // captures can still matter.
             if (
@@ -481,8 +535,12 @@ struct Thread {
 #endif
                 best > -WIN && is_quiet &&
                 (quiet_count > ((QUIET_BASE + depth * depth) >> !is_improving) ||
-                 (depth < 10 && !board.checkers && stack_eval[ply] + FUTILITY_MARGIN * depth +
-                  move_scores[i] / FUTILITY_HISTORY_DIV + FUTILITY_BASE < alpha))) {
+                 (depth < 10 && !board.checkers && stack_eval[ply] +
+#ifdef QUARK_REDUCED
+                  45 * expected + move_scores[i] / 48 + 70 < alpha))) {
+#else
+                  FUTILITY_MARGIN * depth + move_scores[i] / FUTILITY_HISTORY_DIV + FUTILITY_BASE < alpha))) {
+#endif
 #ifdef QUARK_NNUE
                 // The remaining quiets all fail the same pruning test.
                 for (i32 k = move_count - 1; k > i; k--)
@@ -520,6 +578,19 @@ struct Thread {
                 continue;
 
 #ifdef QUARK_NNUE
+#ifdef QUARK_PRUNE
+            // Use the cost-weighted fit only after checking legality. Check and
+            // exchange terms vary by move, so this cannot discard later quiets.
+            if (
+#ifdef QUARK_ADAPTIVE
+                tactical &&
+#endif
+                ply && !is_pv && depth > 0 && depth <= 6 && best > -WIN && is_quiet && !board.checkers &&
+                stack_eval[ply] + 150 + move_scores[i] / 110 - 24 * i32(bit_width(u64(quiet_count))) -
+                5 * depth + 16 * is_improving + 91 * !!child.checkers -
+                132 * ((danger >> move_to(move) & 1) && !board.see(move, 0)) < alpha)
+                continue;
+#endif
             // ProbCut. Confirm a promising capture with a reduced search
             // before skipping the full-depth search at this node.
             if (!is_pv && depth >= 5 && !excluded && !board.checkers && !is_quiet &&
@@ -607,6 +678,9 @@ struct Thread {
                     (tt.move && !board.quiet(tt.move)) +
                     // Cutoff count
                     (cutoff_count[ply + 1] > 3)
+#ifdef QUARK_ADAPTIVE
+                    + (!tactical && !pvnode && is_quiet && !child.checkers && !is_improving && move_scores[i] < 0)
+#endif
 #ifdef QUARK_TEACHER
                     + (is_quiet && !pvnode && !is_improving && depth >= 4 &&
                        move_scores[i] < 0 && !board.checkers && !child.checkers)
@@ -618,9 +692,39 @@ struct Thread {
                     reduction = min(reduction, depth_next - 1);
 #endif
 
+#ifdef QUARK_EFFORT
+                // Previous iterations already spent over 1% of this search on the move.
+                if (!ply && is_quiet && 100 * nodes_table[move & 4095] > nodes)
+                    reduction--;
+#endif
+#ifdef QUARK_LMR
+                // Rounded log odds from scripts/mini_lmr.py, in tenths. Approximate
+                // log2(1 + prior nodes) by the bit width, including zero.
+                if (!ply && is_quiet && reduction >= 2 &&
+                    21 * board.see(move, 0) + 10 * !!child.checkers +
+                    6 * (board.board[move_from(move)] >= WHITE_KNIGHT && (danger >> move_from(move) & 1)) +
+                    5 * i32(bit_width(nodes_table[move & 4095])) - 2 * depth >= 31)
+                    reduction--;
+#endif
                 if (reduction > 0) {
                     score = -search(child, -alpha - 1, -alpha, ply + 1, depth_next - reduction);
 
+#ifdef QUARK_NNUE
+#ifdef OB_MINI
+                    // A reduced fail-low skips the normal full-depth search.
+                    // Record the information that was available before the probe.
+                    if (trace_reductions && !ply && is_quiet && depth >= 6 && reduction >= 2 &&
+                        score <= alpha && !STOP && abs(alpha) < 2000) {
+                        cout << "lmr " << profile_index << " " << depth << " ";
+                        print_move(move);
+                        cout << " " << board.see(move, 0) << " " << !!child.checkers
+                             << " " << (board.board[move_from(move)] >= WHITE_KNIGHT &&
+                                        (danger >> move_from(move) & 1))
+                             << " " << nodes_table[move & 4095] << " " << nodes_start
+                             << " " << reduction << " " << alpha - score << '\n';
+                    }
+#endif
+#endif
                     // Adjust depth only for a re-search.
                     if (score > alpha)
                         depth_next += (score > best + DEEPER_MARGIN) - (score < best + SHALLOWER_MARGIN && reduction > 1);

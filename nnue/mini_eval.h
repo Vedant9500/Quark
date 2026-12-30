@@ -418,16 +418,7 @@ inline bool load_file(const char* path) {
 }
 
 #ifdef NNUE_THREATS
-inline int32_t evaluate(const Acc& raw, int stm, unsigned flags) {
-    // Threat weights use one quarter of the piece-square quantization step.
-    Acc acc;
-    acc.pc = raw.pc;
-    for (int c = 0; c < 2; ++c) {
-        auto white = threat_sum[c][flags & 255], black = threat_sum[!c][flags >> 8 & 255];
-        auto extra1 = threat_sum[c + 2][flags >> 16 & 255], extra2 = threat_sum[!c + 2][flags >> 24];
-        for (int j = 0; j < width(); ++j)
-            acc.v[c][j] = 4 * raw.v[c][j] + white[j] + black[j] + extra1[j] + extra2[j];
-    }
+inline int32_t evaluate(const Acc& acc, int stm, unsigned flags) {
 #else
 inline int32_t evaluate(const Acc& acc, int stm) {
 #endif
@@ -458,13 +449,33 @@ inline int32_t evaluate(const Acc& acc, int stm) {
         alignas(32) uint8_t a8[512];
         for (int j = 2 * h; j < np; ++j) a8[j] = 0;
         for (int p = 0; p < 2; ++p) {
-            const auto* a = acc.v[stm ^ p].data();
+            const int c = stm ^ p;
+            const auto* a = acc.v[c].data();
+#ifdef NNUE_THREATS
+            // Threat weights have one quarter of the piece-square step.
+            const auto* white = threat_sum[c][flags & 255];
+            const auto* black = threat_sum[!c][flags >> 8 & 255];
+            const auto* extra1 = threat_sum[c + 2][flags >> 16 & 255];
+            const auto* extra2 = threat_sum[!c + 2][flags >> 24];
+#endif
             const int base = p * h;
 #if defined(__AVX512BW__) && NNUE_S_SHIFT == 10 && NNUE_ENC == 8 && NNUE_HIDDEN % 32 == 0
             // Even at 32 pieces plus all 32 threats the shifted sum fits int16.
             // Center the unsigned scale before the signed rounded multiply.
             for (int j = 0; j < h; j += 32) {
-                auto v = _mm512_slli_epi16(_mm512_loadu_si512(a + j), 15 - shift);
+                auto v = _mm512_loadu_si512(a + j);
+#ifdef NNUE_THREATS
+                // A pair sums 16 signed int4 weights, so it fits in one
+                // signed byte. Widen before combining the two pairs.
+                auto pair_sum = [j](const int8_t* x, const int8_t* y) {
+                    return _mm512_cvtepi8_epi16(_mm256_add_epi8(
+                        _mm256_loadu_si256((const __m256i*)(x + j)),
+                        _mm256_loadu_si256((const __m256i*)(y + j))));
+                };
+                v = _mm512_add_epi16(_mm512_slli_epi16(v, 2),
+                    _mm512_add_epi16(pair_sum(white, black), pair_sum(extra1, extra2)));
+#endif
+                v = _mm512_slli_epi16(v, 15 - shift);
                 auto s = _mm512_xor_si512(_mm512_loadu_si512(NET.s_q.data() + j), _mm512_set1_epi16(-32768));
                 auto x = _mm512_add_epi16(v, _mm512_mulhrs_epi16(v, s));
                 x = _mm512_adds_epi16(x, _mm512_loadu_si512(NET.b_ft_q.data() + j));
@@ -475,7 +486,12 @@ inline int32_t evaluate(const Acc& acc, int stm) {
             }
 #else
             for (int j = 0; j < h; ++j) {
-                const int x = std::clamp(NET.b_ft_q[j] + ((a[j] * NET.s_q[j] + half) >> shift), 0, 256);
+#ifdef NNUE_THREATS
+                const int value = 4 * a[j] + white[j] + black[j] + extra1[j] + extra2[j];
+#else
+                const int value = a[j];
+#endif
+                const int x = std::clamp(NET.b_ft_q[j] + ((value * NET.s_q[j] + half) >> shift), 0, 256);
                 a8[base + j] = uint8_t(std::min(255, (x * x) >> 8));
             }
 #endif

@@ -260,6 +260,7 @@ i32 main() {
         if (!(limit >> budget) || budget <= 0) return 1;
         profile_limit = budget;
         trace_branches = argc > 3 && string(argv[3]) == "branches";
+        trace_reductions = argc > 3 && string(argv[3]) == "reductions";
         static Thread worker;
         string line;
         while (getline(cin, line)) {

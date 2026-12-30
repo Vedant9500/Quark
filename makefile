@@ -14,7 +14,7 @@ BIN_X86_64_V1 := quark-$(OSNAME)-x86-64$(SUFFIX)
 BIN_X86_64_V2 := quark-$(OSNAME)-x86-64-v2$(SUFFIX)
 BIN_X86_64_V3 := quark-$(OSNAME)-x86-64-v3$(SUFFIX)
 
-.PHONY: quark nnue nnue-pure check-nnue nano mini tcec nano-bench v1 v2 v3 release minifier check tuner clean
+.PHONY: quark nnue nnue-pure check-nnue nano mini tcec nano-bench v1 v2 v3 release minifier check tuner clean lichess
 
 quark:
 	g++ -DNDEBUG -std=c++23 -O3 -march=native -pthread $(OSFLAG) src/main.cpp -o $(EXE)$(SUFFIX)
@@ -56,11 +56,10 @@ mini:
 	fi
 	python3 nnue/pack_mini.py --net "$(MINI_NET)" --meta "$(MINI_META)" --out quark-mini --mode $(MINI_MODE)
 
-.PHONY: mini-bench mini-teacher
-mini-teacher: MINI_BENCH_OUT = nnue/build/quark-mini-teacher-bench
-mini-teacher: MINI_SEARCH = teacher
-mini-teacher: mini-bench
-	python3 nnue/pack_mini.py --teacher --net "$(MINI_NET)" --meta "$(MINI_META)" --out nnue/build/quark-mini-teacher --mode $(MINI_MODE)
+.PHONY: mini-bench mini-teacher mini-effort mini-lmr mini-checks mini-prune mini-reduced mini-adaptive
+mini-teacher mini-effort mini-lmr mini-checks mini-prune mini-reduced mini-adaptive: mini-%:
+	$(MAKE) mini-bench MINI_SEARCH=$* MINI_BENCH_OUT=nnue/build/quark-mini-$*-bench
+	python3 nnue/pack_mini.py --search $* --net "$(MINI_NET)" --meta "$(MINI_META)" --out nnue/build/quark-mini-$* --mode $(MINI_MODE)
 
 MINI_BENCH_OUT ?= quark-mini-bench
 mini-bench: minifier
@@ -105,7 +104,7 @@ clean:
 	@rm -f -- quark-tcec
 	@rm -f -- quark-nano-bench$(SUFFIX)
 	@rm -f -- quark-mini-bench$(SUFFIX) nnue/build/mini-bench.raw
-	@rm -f -- nnue/build/quark-mini-teacher nnue/build/quark-mini-teacher-bench$(SUFFIX)
+	@rm -f -- $(foreach search,teacher effort lmr checks prune reduced adaptive,nnue/build/quark-mini-$(search) nnue/build/quark-mini-$(search)-bench$(SUFFIX))
 	@rm -f -- $(BIN_X86_64_V1)
 	@rm -f -- $(BIN_X86_64_V2)
 	@rm -f -- $(BIN_X86_64_V3)

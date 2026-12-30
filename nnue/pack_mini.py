@@ -13,13 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 LIMIT_BYTES = 32_768
 
 
-def engine_source(mode: str = "native", *, threats: bool = False, teacher: bool = False) -> bytes:
+def engine_source(mode: str = "native", *, threats: bool = False, search: str = "") -> bytes:
     subprocess.run(["make", "minifier"], cwd=ROOT, check=True)
     args = ["./mini", "nnue", mode]
     if threats:
         args.append("threats")
-    if teacher:
-        args.append("teacher")
+    if search:
+        args.append(search)
     return subprocess.check_output(args, cwd=ROOT)
 
 
@@ -159,7 +159,11 @@ def main():
     ap.add_argument("--net", required=True, type=Path)
     ap.add_argument("--meta", required=True, type=Path)
     ap.add_argument("--mode", choices=("native", "portable"), default="native")
-    ap.add_argument("--teacher", action="store_true", help="Experimental search fitted to Stockfish traces")
+    searches = ap.add_mutually_exclusive_group()
+    searches.add_argument("--teacher", dest="search", action="store_const", const="teacher",
+                          help="Experimental search fitted to Stockfish traces")
+    searches.add_argument("--search", choices=("teacher", "effort", "lmr", "checks", "prune", "reduced", "adaptive"), default="",
+                          help="Select an experimental Mini search")
     ap.add_argument("--src", type=Path, help="Self-contained custom C++ source using QUARK_NET")
     ap.add_argument("--out", type=Path, default=Path("quark-mini"))
     ap.add_argument("--limit", type=int, default=LIMIT_BYTES)
@@ -167,10 +171,10 @@ def main():
 
     net = args.net.read_bytes()
     meta = args.meta.read_text()
-    if args.teacher and (args.src or not uses_threats(meta)):
-        ap.error("--teacher requires the standard Mini source and a threat network")
+    if args.search and (args.src or not uses_threats(meta)):
+        ap.error("Experimental searches require the standard Mini source and a threat network")
     source = args.src.read_bytes() if args.src else engine_source(
-        args.mode, threats=uses_threats(meta), teacher=args.teacher)
+        args.mode, threats=uses_threats(meta), search=args.search)
     blob, launcher, code = pack(net, meta, source, custom=bool(args.src))
     total = len(blob)
     print(f"launcher={launcher} B + src_xz={code} B + net_xz={len(net)} B = {total:,} B (limit {args.limit:,} B)")

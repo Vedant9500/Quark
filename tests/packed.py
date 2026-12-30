@@ -22,7 +22,7 @@ def search(executable, tmp, *, reset=False):
     legal.update(("b1a3", "b1c3", "g1f3", "g1h3"))
     moves = [line.split()[1] for line in reply if line.startswith("bestmove ")]
     assert len(moves) == 2 and all(move in legal for move in moves), reply
-    if executable in ("./quark-mini", "nnue/build/quark-mini-teacher"):
+    if executable == "./quark-mini" or str(executable).startswith("nnue/build/quark-mini-"):
         # On a timeout the reported move must agree with the last completed PV.
         pv = None
         for line in reply:
@@ -39,7 +39,7 @@ def search(executable, tmp, *, reset=False):
     print(f"{executable} returned legal moves in both games")
 
 
-def check_mini(work, teacher=False):
+def check_mini(work, variant=None):
     # Compile the bench variant directly so perft and fixed-depth search use
     # the same move generator, history and network as the launcher.
     net = work / "weights"
@@ -56,8 +56,8 @@ def check_mini(work, teacher=False):
         if mode == "portable" and platform.machine() == "x86_64":
             flags = ["-march=x86-64"]
         args = ["./mini", "nnue-bench", mode, "threats"]
-        if teacher:
-            args.append("teacher")
+        if variant:
+            args.append(variant)
         source = subprocess.check_output(args)
         subprocess.run(["g++", "-O3", "-std=c++23", *flags,
                         "-include", "nnue/mini/mini_meta.h", "-include", "nnue/mini_eval.h",
@@ -90,6 +90,17 @@ def check_mini(work, teacher=False):
             line.append((int(total), int(score), move))
         assert lines[0] and lines[0] == lines[2] and lines[1][0][2] == "a7a8q", lines
         profiles.append(lines)
+        reductions = subprocess.check_output(
+            [exe, "profile", "5000", "reductions"], input=f"{opening}\n{promotion}\n{opening}\n",
+            env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
+        ).splitlines()
+        assert [row for row in reductions if not row.startswith("lmr ")] == rows
+        probes = [row.split() for row in reductions if row.startswith("lmr ")]
+        assert probes
+        for _, index, depth, move, safe, check, escape, prior, total, reduction, gap in probes:
+            assert int(depth) >= 6 and int(reduction) >= 2 and int(gap) >= 0
+            assert 0 <= int(prior) <= int(total) <= 5000
+            assert {safe, check, escape} <= {"0", "1"}
         branches = subprocess.check_output(
             [exe, "profile", "5000", "branches"], input=f"{opening}\n{promotion}\n{opening}\n",
             env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
@@ -121,6 +132,7 @@ with tempfile.TemporaryDirectory() as directory:
     if "--mini" in sys.argv:
         search("./quark-mini", tmp, reset=True)
         check_mini(work)
-    if "--teacher" in sys.argv:
-        search("nnue/build/quark-mini-teacher", tmp, reset=True)
-        check_mini(work, teacher=True)
+    for variant in ("teacher", "effort", "lmr", "checks", "prune", "reduced", "adaptive"):
+        if "--" + variant in sys.argv:
+            search("nnue/build/quark-mini-" + variant, tmp, reset=True)
+            check_mini(work, variant)

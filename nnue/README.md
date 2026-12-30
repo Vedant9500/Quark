@@ -21,6 +21,12 @@ run outside the repository without PyTorch, xz or an external weights file.
 | `make nnue-pure` | `quark-nnue-pure` | Full search with NNUE alone |
 | `make mini` | `quark-mini` | Compact search with bundled NNUE |
 | `make mini-teacher` | `nnue/build/quark-mini-teacher` | Experimental search fitted to Stockfish development branch counts |
+| `make mini-effort` | `nnue/build/quark-mini-effort` | Protect quiet root moves with more than 1% prior search effort |
+| `make mini-lmr` | `nnue/build/quark-mini-lmr` | Apply fitted late move reductions at the root |
+| `make mini-checks` | `nnue/build/quark-mini-checks` | Prioritize direct checks before quiet pruning |
+| `make mini-prune` | `nnue/build/quark-mini-prune` | Add a pruning rule fitted to deeper Mini replays |
+| `make mini-reduced` | `nnue/build/quark-mini-reduced` | Estimate reduced depth for quiet futility pruning |
+| `make mini-adaptive` | `nnue/build/quark-mini-adaptive` | Switch pruning and check ordering using king pressure and piece threats |
 
 The full builds accept `NET=path` for another compressed network or the raw
 payload from `export.py --full-out`. The default `NNUE_FLAGS=-march=native`
@@ -52,7 +58,10 @@ QUARK_NET=nnue/build/mini-bench.raw ./quark-mini-bench profile 120000 < tests/op
 
 Use one nonterminal FEN per line. The last command prints the zero-based
 position index, completed depth, cumulative nodes, score and move. Each
-position starts with empty history and hash tables. The script reports
+position starts with empty search histories and an empty transposition
+table. The threat network also uses a 384 KiB evaluation cache shared
+between positions. It retains static scores and attack information
+before any history adjustments. The script reports
 how many positions reached each depth. It counts unfinished positions
 above the budget when calculating the median and leaves the median
 unavailable when half or more fall short. The optional Stockfish run

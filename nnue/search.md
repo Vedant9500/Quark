@@ -274,3 +274,458 @@ Fastchess used 1+0.01 and ten concurrent games. I verified both colors
 were played on each of 200 distinct opening lines from `8moves_v3.pgn`
 absent from all three splits. Other CPU jobs overlapped with the match.
 This result leaves the gain unresolved. The default remains unchanged.
+
+## Learning when to reduce root moves, December 30, 2026
+
+The earlier teacher build adjusted quiet move ordering. The new experiments
+keep Mini's ordering and change how deeply it probes a late quiet move.
+The reference is the default Mini from `fbab77b`.
+
+```sh
+make mini-bench
+OPENBLAS_NUM_THREADS=1 python3 scripts/mini_lmr.py nnue/build/dev-traces/data
+make mini-effort
+make mini-lmr
+python3 tests/mini_tree.py
+python3 tests/packed.py --mini --teacher --effort --lmr
+```
+
+The packed test also needs built Nano, Mini and teacher launchers. Use
+`make nano mini mini-teacher` to build them first. The fitting command
+prints weights and validation statistics without editing engine sources.
+It requires NumPy, SciPy and the 40k trace shards from the larger fit.
+
+### What the model predicts
+
+`profile 16000 reductions` adds a line whenever a quiet root move at
+depth six or more failed to beat alpha after a reduction of at least two
+plies. The search must have finished the probe with an absolute alpha
+below 2,000. A completed probe can belong to an unfinished iteration.
+Fields follow this order.
+
+```text
+lmr position depth move safe check escape prior_nodes nodes_before reduction alpha_minus_score
+```
+
+Each row is a search decision. A move can appear at multiple depths or
+during aspiration retries. A hit means Stockfish picked that move at 40k.
+This target cannot establish that a deeper Mini search would pick it or
+that picking it would win the game.
+
+I fitted logistic regression on 1,103,157 probes from 8,000 positions.
+The features use only information available before the reduced search.
+The bias was −7.069. The coefficients were +2.077 for passing the static
+exchange test, +1.046 for giving check, +0.569 for moving a non-pawn
+from an attacked square, +0.485 for log2(1 + previous nodes spent on the
+move), and −0.194 per ply of depth. The labels came from the first key
+of the teacher's final completed root iteration.
+
+On 273,468 validation probes from 2,000 other positions, 3,739 were
+hits. The validation set also served to screen candidate thresholds.
+
+| Selection rule | Probes flagged | Hits | Share of all hits |
+| --- | ---: | ---: | ---: |
+| Previous effort over 1% | 32,774 | 1,793 | 47.95% |
+| Fitted log odds at least −4 | 42,178 | 2,052 | 54.88% |
+| Integer approximation in Mini | 72,315 | 2,582 | 69.06% |
+
+`mini-effort` removes one ply of reduction if the quiet root move
+has already used more than 1% of total search nodes. It can also remove
+a one-ply reduction. `mini-lmr` removes one ply from reductions of two
+or more when the integer rule fires. It rounds the coefficients to
+tenths and uses bit width for the logarithm. This approximation flagged
+more probes than the original fit. Both rules apply across depths.
+Neither changes captures or internal nodes directly.
+
+### Search results
+
+| Build | Depth at 40k | Same choice as Stockfish | Under 1% on Stockfish's move | Puzzle starts at 30k |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 12.63 | 52.66% | 15.82% | 904 |
+| Effort | 12.62 | 52.48% | 14.88% | 914 |
+| Fitted LMR | 12.60 | 52.36% | 13.74% | 916 |
+
+The first three measures use 5,000 test positions and the last completed
+iteration of each engine. Puzzles use the earlier 1,000-position set.
+Against the deeper 160k reference on 750 positions, move agreement was
+53.87%, 52.80% and 51.87% respectively.
+
+I forced each distinct candidate through a separate 160k Stockfish
+search where any Mini build changed its move. Effort changed 241 choices
+relative to default. Excluding eight comparisons with mate scores, it
+gained at least 50 cp in 22 cases and lost at least 50 cp in 37.
+Fitted LMR changed 233 choices, with 24 such gains and 32 losses after
+excluding ten comparisons with mate scores. These scores share an
+evaluator and are sensitive to the search budget.
+
+```text
+r1b1qrk1/p1p1b1pp/1np5/3pP1B1/8/1N3N2/PPQ2PPP/R4RK1 b - - 4 14
+```
+
+Here default Mini found 14...Rxf3 at depth 13 under the 40k cap.
+Both variants completed depth 11 and played 14...Bxg5. At 160k both
+recovered 14...Rxf3. Stockfish scored the moves +88 and −94 cp for
+Black with one million nodes per forced move. Extra work on quiet moves
+can leave too little time to finish an iteration that finds a capture.
+
+### Paired matches against default Mini
+
+| Candidate | Clock | Wins | Draws | Losses | Elo |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Extra reduction for unsafe quiet moves | 0.6+0.006 | 62 | 158 | 80 | −20.87 ±26.41 |
+| Effort | 0.6+0.006 | 115 | 204 | 81 | +29.60 ±24.55 |
+| Effort confirmation | 1+0.01 | 182 | 431 | 187 | −2.17 ±15.96 |
+| Fitted LMR | 0.6+0.006 | 86 | 190 | 84 | +1.93 ±25.14 |
+
+Each match used both colors. I checked that all 930 opening pairs were
+distinct and absent from the trace splits. Fastchess ran 9, 10, 11 and
+4 concurrent games respectively. Some matches and other CPU work
+overlapped. The clean builds exclude the workspace's separate mate stop.
+Effort's first result did not repeat on fresh openings at the longer
+clock. Both new searches remain opt-in. The default and earlier teacher
+launchers were byte-identical to their controls. The clean effort and
+LMR launchers were 31,448 and 31,483 bytes. Native and portable builds
+agreed on 2,663,482 and 2,684,599 fixed-depth nodes respectively.
+
+## Cost of internal quiet pruning, December 30, 2026
+
+I compared Mini against the local Stockfish development snapshot
+`feb944e2d7a5549e46a7fa741422e2729b4be706`. The search source matched
+that Git object byte for byte. These are the relevant decisions in that
+revision.
+
+* [Quiet move ordering](https://github.com/official-stockfish/Stockfish/blob/feb944e2d7a5549e46a7fa741422e2729b4be706/src/movepick.cpp#L227-L264)
+  rewards direct checks that pass a static exchange test. This improves
+  the chance a forcing move is tried before quiet moves get skipped.
+* [Shallow pruning](https://github.com/official-stockfish/Stockfish/blob/feb944e2d7a5549e46a7fa741422e2729b4be706/src/search.cpp#L1212-L1297)
+  estimates the next reduced depth. Checks and captures follow different
+  tests from ordinary quiet moves. For quiet moves, history affects the
+  depth estimate and the allowed exchange loss varies quadratically with
+  that estimate. The move-count limit can still skip later checks.
+* [Reductions and re-search](https://github.com/official-stockfish/Stockfish/blob/feb944e2d7a5549e46a7fa741422e2729b4be706/src/search.cpp#L1378-L1465)
+  use the expected node type, transposition table information, correction
+  magnitude and move history. Stockfish keeps a minimum search depth
+  and can re-search when the reduced probe beats alpha.
+* [Quiescence](https://github.com/official-stockfish/Stockfish/blob/feb944e2d7a5549e46a7fa741422e2729b4be706/src/search.cpp#L1849-L1884)
+  treats checks and recaptures specially before applying the capture-count
+  limit. Mini already filters captures by exchange value. The new
+  experiments focus on quiet moves outside quiescence.
+
+### What Mini skipped
+
+I sampled 871,328 quiet decisions on 7,500 roots at 12,000 Mini nodes
+per root. Each candidate was legal, came after a viable move at a
+non-PV node outside check, and had one to six plies left. When Mini
+skips a whole group of quiets, only the first rejected move is visible.
+
+I replayed the candidate from the original parent with a normal
+unreduced narrow window, then a full window at child depth
+`max(3, depth + 1)`. Each replay restored table writes, histories,
+stack and counters. I verified that the original search and the
+instrumented one produced identical sampled decisions and the same
+final completed profiles on all 7,500 roots. Ten deeper probes hit the
+40,000-node limit and were excluded from fitting and scoring.
+
+Of 19,250 validation moves rejected by the move-count limit, 549
+exceeded alpha in the deeper replay (2.85%). Of 513 safe checks in
+that group, 67 did so (13.06%). A safe check here means a move that
+gives check and passes Mini's zero-threshold exchange test.
+
+I also sampled 20,000 distinct internal positions by rejection reason.
+Stockfish evaluated the candidate and a searched alternative separately
+at 12,000 nodes per forced move with a fresh hash. Among non-mate
+training pairs rejected by move count or futility, 46 of 135 safe checks
+beat the alternative by at least 50 cp. The validation result was 14 of
+36. For safe non-checks it was 155 of 1,068 in validation. Such a gap
+does not establish that the candidate would clear Mini's alpha. The
+reference move is the best move Mini searched at a narrow-window node
+and may itself be poorly evaluated.
+
+### Experimental builds
+
+```sh
+make mini-checks mini-prune mini-reduced
+OPENBLAS_NUM_THREADS=1 python3 scripts/mini_pruning.py nnue/build/prune/dataset
+python3 tests/mini_tree.py
+```
+
+The fit reads the extracted `train.npy` and `validation.npy` files.
+The dataset README describes the replay code and row format. The scripts
+use the Stockfish pairs as a separate quality check. The fitting labels
+come from Mini's deeper scores relative to the actual parent alpha.
+Those scores are in Mini units, which can differ from Stockfish cp.
+
+* **Checks** adds 4,800 ordering points to direct quiet checks by knights,
+  bishops, rooks and queens when the destination appears safe or passes
+  the exchange test. The bonus also affects the existing history-based
+  pruning and reductions.
+* **Prune** adds a per-move test learned from 695,741 training rows.
+  A positive margin gets a weight of one plus the margin divided by 50,
+  capped at five. I scaled the coefficients by the static evaluation
+  coefficient and rounded them to integer operations. On 175,587
+  validation rows the offline margin of 150 flagged 13.56% of searched
+  candidates. Of those, 0.697% exceeded alpha and 0.161% exceeded it
+  by at least 50. This estimate uses the original move order. In the
+  engine the check bonus changes history scores, and exchange tests are
+  gated by the enemy attack map. The rule tests each legal candidate
+  separately because a later move may give check.
+* **Reduced** combines the check bonus with a quiet futility test using
+  the expected probe depth after the base reduction. It uses a margin
+  tuned to Mini's scores. It does not implement all of Stockfish's tests.
+
+### Results
+
+| Build | Bytes | Bench nodes | Million nodes/s | Opening nodes to depth 12 | Puzzle nodes to depth 12 | Puzzle starts | Same move as 160k teacher |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 31,443 | 2,536,451 | 3.29 | 40,603 | 14,421 | 904 | 53.87% |
+| Checks | 31,514 | 2,731,220 | 3.07 | 43,939.5 | 13,580.5 | 926 | 54.40% |
+| Prune | 31,569 | 2,471,203 | 3.10 | 44,698.5 | 12,568.5 | 927 | 55.20% |
+| Reduced | 31,536 | 2,701,810 | 3.18 | 47,524.5 | 13,245 | 920 | 53.07% |
+
+Depth costs are medians over 128 openings and 1,000 puzzles with caps
+of 120k and 30k respectively. Unfinished depths count above the cap.
+Move agreement uses 750 test positions at 40k Mini nodes. Throughput
+uses the median of four interleaved fixed-depth runs after the matches.
+These are separate measures. Prune saved 2.6% of bench nodes while
+throughput fell by 5.6%. Its tactical savings did not extend to openings.
+
+| Candidate | Opponent | Clock | Wins | Draws | Losses | Elo |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Checks | Default | 0.6+0.006 | 103 | 211 | 86 | +14.77 ±23.27 |
+| Checks | Default | 1+0.01 | 136 | 328 | 136 | 0.00 ±17.74 |
+| Prune | Checks | 0.6+0.006 | 99 | 196 | 105 | −5.21 ±23.99 |
+| Reduced | Checks | 0.6+0.006 | 100 | 201 | 99 | +0.87 ±21.76 |
+
+I verified 900 distinct opening pairs outside the original dataset.
+Fastchess used 9, 8, 7 and 7 concurrent games respectively. Other jobs
+shared the CPU. Each experimental launcher matched its tested packed
+input byte for byte in a clean tree without the workspace mate stop.
+Native and portable fixed-depth node counts agreed, and all three
+passed perft. The default launcher stayed byte-identical to the control.
+
+## Position-dependent search
+
+`make mini-adaptive` builds a separate experiment. Test it with
+`python3 tests/packed.py --adaptive` after building Nano. The control
+is the default search at `fbab77b`. Both use the same weights and
+the same 8 MiB hash table.
+
+### Which Stockfish ideas does Mini use?
+
+| Decision | Default Mini | Experiments |
+| --- | --- | --- |
+| Estimate the reduced depth before pruning a quiet move | Uses current depth. The reduction comes later. | Reduced estimates depth from move rank and depth. Adaptive keeps the original futility formula. |
+| Rank safe checks before the quiet-move limit | Reduces a checking move less if it survives pruning. | Checks, Prune and Reduced reward direct checks. Adaptive does this under tactical pressure. All four omit pawn, castling and discovered checks from the bonus. |
+| Use history, improvement and exchange safety | History affects ordering and futility. Improvement affects reverse futility and the quiet limit. Static exchange evaluation filters losing moves. | Adaptive also runs Prune's fitted per-move test under pressure. |
+| Vary reductions by node type and evaluation uncertainty | Uses principal variation status, including prior hash-table evidence, and child cutoff counts. Correction history adjusts the evaluation. | Adaptive uses threats and improvement. Neither build predicts cut versus all nodes or scales reductions by the magnitude of the evaluation correction. |
+
+### How the switch works
+
+The evaluator already counts attacks for the network. At each node,
+either side can trigger the tactical rules by attacking a weak non-pawn
+piece, controlling a square next to the enemy king twice or controlling
+at least three such squares. A side in check skips evaluation and keeps
+the tactical settings. When a hash move cuts off, no checking squares
+need to be computed. Otherwise the tactical branch computes knight and
+slider check targets once for the batch of quiet moves.
+
+Elsewhere the reverse futility margin falls from 82 to 66 per ply.
+After a null move falls short of beta by 1–56 points, the engine still
+searches a real move but spends one fewer ply. This adapts the
+[Stockfish null-move near miss](https://github.com/official-stockfish/Stockfish/blob/feb944e2d7a5549e46a7fa741422e2729b4be706/src/search.cpp#L1108-L1111)
+to Mini's existing null search. A late quiet move with a negative
+ordering score gets one extra ply of reduction outside the principal
+variation if the position is failing to improve and the move gives no check.
+
+I screened 65 settings using 96 openings at 75k nodes and 640 puzzle
+starts at 22k. The selected setting reached depth 12 in a median 39,343
+opening nodes and found 585 starts. Default used 44,167 and found 569.
+I also tested predicted cut nodes and the absolute evaluation correction
+in a separate 24-setting screen. For example, backing off reductions
+when the correction reached 40 points and increasing them at expected
+cut nodes without a hash move found 589 starts but raised opening cost
+to 45,975. Those adjustments stayed out of the build.
+
+### Evaluation on separate positions
+
+| Metric | Default | Adaptive |
+| --- | ---: | ---: |
+| Median nodes to depth 12 on 128 openings | 40,603 | 39,057 |
+| Mean completed depth at 120k on those openings | 13.60 | 14.02 |
+| Median nodes to depth 12 on 1,000 puzzles | 14,421 | 12,528 |
+| Puzzles reaching depth 12 within 30k | 876 | 930 |
+| Correct puzzle first moves at 30k | 904 | 924 |
+| Same move as Stockfish at 160k on 750 positions, Mini at 40k | 404 | 394 |
+| Less than 1% of effort on that Stockfish move | 101 | 112 |
+
+Adaptive reached depth 12 more cheaply on 75 of 128 openings. A paired
+bootstrap of the median cost change gave a wide 95% interval from
+−13.0% to +7.8%. It solved 37 puzzle starts that default missed and
+missed 17 that default found. These tests measure the first move only.
+
+On 252 disagreements I forced both choices through separate 160k-node
+Stockfish searches with a fresh hash. Nine comparisons involved a mate
+score. In the other 243, each build had the higher score 113 times and
+17 tied. Adaptive was better by at least 50 cp in 28 and worse by at
+least 50 cp in 39. In ten of the 39, it spent less than 1% of completed
+search nodes on the default move. In 19 it had actually selected the
+default move at some iteration of depth six or more.
+
+`3q2k1/5ppb/1rp1p3/3p4/p2P2P1/Pr2PP1N/1P1Q1R1P/2R3K1 w - - 5 33`
+
+In this position (probe 102), both builds completed depth 11 at the 40k
+budget. Default first chose 33.Rc3 at depth nine and had spent 8,236 nodes
+on it by depth 11. Adaptive had spent 60 and chose 33.Qe1. Stockfish
+gave Rc3 +19 and Qe1 −89 cp in the forced searches. With more time,
+Adaptive found Rc3 at depth 12 after 50,502 nodes and kept it through
+depth 17. This is an example of a late discovery. Root visits alone
+cannot establish which internal pruning decision caused the delay.
+
+Removing just the near-null rule recovered the default choice on 19
+of those 39 misses, but also lost seven of the 28 gains back to default.
+This comparison selects positions by outcome. On 1,250 validation
+positions at 20k Mini nodes, removing it raised agreement with the 40k
+teacher from 49.68% to 50.40%. On another 2,000 test positions at 40k
+each, removing it lowered agreement from 53.60% to 52.60%. Default
+scored 53.05% there. These results give little support for using move
+agreement alone to decide which rule to keep.
+
+The tactical switch fired on 30.4% of positive-depth evaluations in
+the openings and 68.8% in the puzzles. Counting positive-depth batches
+that needed scoring after the hash move, 696,280 of 2,296,387 opening
+batches and 3,540,922 of 4,780,434 puzzle batches used tactical ordering.
+The instrumented search reproduced the completed profiles byte for byte.
+
+### Paired matches
+
+| Opponent | Clock | Wins | Draws | Losses | Elo and approximate 95% interval |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default | 0.6+0.006 | 124 | 250 | 106 | +13.0 [−9.0, +35.2] |
+| Default | 1+0.01 | 161 | 418 | 141 | +9.7 [−6.7, +26.0] |
+
+Both matches used the clean default (31,443 bytes) and Adaptive
+(31,640 bytes), with 11 concurrent games. Pooling the two clocks by
+game gives 619/1,200 and **+11.0 Elo [−2.2, +24.2]**. The interval
+uses the observed standard error across 600 reversed-color pairs.
+The default stays unchanged. All three earlier experimental launchers
+and the default packed identically to their controls. Native and
+portable Adaptive passed perft and searched 2,186,417 benchmark nodes.
+
+Against the original December 27 Mini, the workspace Adaptive launcher
+(31,652 bytes) scored 306 wins, 156 draws and 38 losses at 1+0.01 with
+12 concurrent games. Both builds included the local forced-mate stop.
+The original was the same 30,514-byte launcher used in the previous
+500-game comparison. The result was **384/500, or +207.95 Elo**.
+Assuming independent opening pairs, the one-sided 95% Hoeffding upper
+bound is `0.768 + sqrt(log(20) / 500)`, or 84.54% (+295.15 Elo).
+That is below the +340 target for this build and test setup. It does
+not establish a ceiling for other 32 KiB engines. Different opening
+samples make subtracting the previous +189 estimate unreliable.
+
+The three matches used 850 distinct openings outside the teacher data,
+each played in both colors. Other tests shared the CPU during parts of
+the matches. Each engine was compiled once from its packed source.
+
+In four interleaved fixed-depth runs after the matches, median speed
+was 3.01 million nodes/s for default, 2.96 for Adaptive, 2.89 for
+Prune and 2.94 for Checks. Adaptive used 13.8% fewer benchmark nodes
+than default at a 1.7% throughput cost. The opening sample's median
+node saving was smaller, at 3.8%.
+
+## Follow-up on the OpenCode experiments
+
+I recounted the PGNs from `/tmp/opencode` with scores from the candidate's
+perspective. The supplied analysis script skips the first game by
+splitting before the second Event header. Fastchess reports the base
+engine first in those logs. The corrected confirmation results at 1+0.01
+were +0.58 ±12.26 Elo for quiet check extensions, −1.04 ±13.92 for a
+root retry within 15 points of alpha, and −2.61 ±11.90 for a tempo bonus
+of 12. None established a gain.
+
+The two strongest repeated results I followed up protected a quiet
+root move that had already consumed more than 5% of the search. Each
+removed one ply from its late move reduction. The candidate scored
++19.71 and +22.03 Elo at 0.2+0.002. Both screens used the same 300
+opening lines.
+
+I tested that rule alone on top of Adaptive. Both engines used the
+same evaluator optimizations below. I selected 600 other opening lines
+outside the teacher dataset and previous screens, played both colors
+at 1+0.01, and checked every game against the book. The candidate scored
+241 wins, 727 draws and 232 losses. Its **+2.61 Elo [−9.46, +14.67]**
+uses an approximate paired 95% interval. I left the rule out.
+
+| Measure | Adaptive | Adaptive with 5% rule |
+| --- | ---: | ---: |
+| Median nodes to depth 12 on 128 openings | 39,057 | 38,112 |
+| Mean depth on the same openings at 120k | 14.02 | 13.96 |
+| Puzzle starts at 30k | 924/1,000 | 926/1,000 |
+| Same choice as the 160k teacher at 40k | 394/750 | 389/750 |
+| Same choice on the other 4,250 tests at 40k each | 2,242 | 2,247 |
+| Below 1% on the teacher's choice on those 4,250 | 651 | 689 |
+
+The two builds disagreed 157 times in the 750-position sample. I forced
+each move separately through Stockfish at 160k nodes with a fresh hash.
+Five pairs had mate scores. Among the other 152, the 5% rule gained at
+least 50 cp in 18 and lost at least 50 cp in 19.
+
+A limitation of using prior effort is that a promising branch may
+never get enough attention to qualify. In 1,467 of the 4,250 other
+positions, Adaptive never chose Stockfish's move at a completed depth
+of six or more and also missed it at the end. On those positions, the
+move averaged 3.39% of root visits. In 897 of the 1,467, its cumulative
+share never exceeded 5% at a completed iteration from depth six through
+the penultimate depth. The engine tests the rule during a search, so
+these snapshots describe effort and cannot identify every trigger.
+
+### Reusing evaluation work
+
+The threat network now applies threat weights during activation. On
+AVX-512BW each pair of eight-row sums lies in [−128, 112]. It is safe
+to add the pair in bytes and widen it before adding the other pair.
+A separate scalar test uses the original weights directly and covers
+both extremes as well as the bundled network.
+
+Mini now caches the scaled static evaluation, enemy attack map and,
+for Adaptive, tactical pressure. The cache holds 16,384 entries of 24
+bytes, or 384 KiB in addition to the existing 8 MiB transposition table.
+It compares the full 64-bit position key on every hit. History corrections
+and search bounds are applied independently. Mini loads a single network
+and reuses the cache across positions.
+
+| Evaluation cache hits | Default | Adaptive |
+| --- | ---: | ---: |
+| 128 openings | 19.54% | 20.91% |
+| 1,000 puzzles | 43.07% | 44.15% |
+
+The pre-change and integrated branch profiles matched byte for byte
+over 52,531 completed iterations on 1,878 positions per build. Native
+and portable tests passed perft and agreed on the fixed-depth node
+counts. The native launchers measured 31,552 and 31,765 bytes in the
+clean comparison. With the workspace forced-mate stop they measured
+31,564 and 31,777 bytes. All eight Mini modes fit the size limit on
+both native and portable builds.
+
+### Direct check against the original Mini
+
+I unpacked the 31,777-byte workspace Adaptive launcher and the original
+30,514-byte December 27 launcher. Both include the local mate stop.
+Each used one thread with 12 simultaneous games at 1+0.01. The 250
+opening lines were distinct from the 600 effort-test lines and each
+was played in both colors. Other jobs shared the CPU during parts of
+both matches. I validated all games against the book.
+
+Adaptive won 310, drew 155 and lost 35, scoring 387.5/500 (77.50%).
+That is **+214.85 Elo** with an approximate paired 95% interval from
++186.77 to +245.67. Assuming independent opening pairs, the one-sided
+95% Hoeffding upper bound is `0.775 + sqrt(log(20) / 500)`, or 85.24%
+(+304.63 Elo). This build falls short of the +340 target at this clock.
+It does not prove the target impossible under the size limit. The earlier
++207.95 estimate used different openings, so the difference between
+those two results cannot isolate the benefit of faster evaluation.
+
+After the matches I interleaved ten fixed-depth runs per build in
+randomized order on the Ryzen 7 7840HS. Default increased from 3.169 to
+3.402 million nodes/s (+7.4%). Adaptive increased from 3.119 to 3.330
+million nodes/s (+6.8%). These are medians on this processor. The
+benchmarks kept exactly 2,536,451 and 2,186,417 nodes respectively.

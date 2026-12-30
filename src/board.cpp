@@ -4,6 +4,15 @@
 #define HASH_NONPAWN_BLACK 1
 #define HASH_PAWN 2
 
+#ifdef QUARK_THREATS
+// Mini uses one thread and loads one network per process. Only the raw
+// evaluation and attack information are reusable across search histories.
+struct EvalEntry {
+    u64 signature, attacks;
+    i32 value, pressure;
+};
+#endif
+
 struct Board {
     u64 checkers,
         hash,
@@ -481,13 +490,27 @@ struct Board {
     i32 eval() const {
 #else
 #ifdef QUARK_THREATS
+#ifdef QUARK_ADAPTIVE
+    i32 eval(u64& danger, i32& tactical) {
+#else
     i32 eval(u64& danger) {
+#endif
 #else
     i32 eval() {
 #endif
 #endif
 #ifdef QUARK_NNUE
 #ifdef QUARK_THREATS
+        static EvalEntry cache[16384];
+        EvalEntry& memo = cache[hash % 16384];
+        if (hash && memo.signature == hash) {
+            danger = memo.attacks;
+#ifdef QUARK_ADAPTIVE
+            tactical = memo.pressure;
+#endif
+            return memo.value;
+        }
+
         // The low two bytes describe tactical features. Bits 0..4 encode pawn and minor-piece threats,
         // attacks on the queen, the bishop pair and double attacks near the king.
         // Bits 5..7 mark attacks on pieces and weak pawn or piece targets.
@@ -537,12 +560,25 @@ struct Board {
         }
         // Quiet history needs the same opponent attack map.
         danger = controls[!stm];
+#ifdef QUARK_ADAPTIVE
+        // Either side has a weak non-pawn target, double control of a
+        // king-ring square or control of at least three ring squares.
+        tactical = (flags[0] | flags[1]) & (128 + 16 + 8 * 65536);
+#endif
         i32 score = nnue::evaluate(acc, stm, flags[0] + flags[1] * 256);
 #else
         i32 score = nnue::evaluate(acc, stm);
 #endif
         // Reduce the influence of the network on pruning in sparse endings.
-        return score * (145 + 4 * POPCNT(colors[0] | colors[1])) / 240;
+        score = score * (145 + 4 * POPCNT(colors[0] | colors[1])) / 240;
+#ifdef QUARK_THREATS
+#ifdef QUARK_ADAPTIVE
+        memo = {hash, danger, score, tactical};
+#else
+        memo = {hash, danger, score, 0};
+#endif
+#endif
+        return score;
 #else
 #ifdef QUARK_NANO
         i32 eval = 0;

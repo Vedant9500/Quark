@@ -11,6 +11,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from mini_fit_tree import Dataset, extract
 from mini_refine import stable
+from mini_lmr import packed_rule, parse
+import mini_pruning
 
 
 def trace():
@@ -24,6 +26,34 @@ def trace():
 
 
 class MiniTreeTest(unittest.TestCase):
+    def test_reduced_probe_and_integer_boundary(self):
+        # A safe escape at depth eight needs four bits of prior effort.
+        output = """0 1 25 4 e2e4
+lmr 0 8 g1f3 1 0 1 7 2200 2 30
+lmr 0 8 b1c3 1 0 1 8 2300 3 0
+"""
+        rows = parse(output, ["g1f3"])
+        self.assertEqual(rows[:, 0].tolist(), [1, 0])
+        self.assertEqual(packed_rule(rows).tolist(), [False, True])
+        with self.assertRaises(ValueError):
+            parse(output, ["g1f3", "d2d4"])
+        with self.assertRaises(ValueError):
+            parse(output.replace("7 2200", "2201 2200"), ["g1f3"])
+
+    def test_pruning_features_exclude_results(self):
+        data = {key: np.zeros(2, dtype=np.int32) for key in mini_pruning.COLUMNS}
+        data["safe"][:] = 1
+        data["quiet"][:] = 2
+        data["depth"][:] = 3
+        data["history"][:] = -155
+        data["check"][1] = 1
+        data["eval_gap"][:] = -100
+        x = mini_pruning.design(data)
+        for name in ("deep_margin", "spent", "probe_margin", "cutoff", "normal_margin"):
+            data[name][:] = [100, -200]
+        np.testing.assert_array_equal(x, mini_pruning.design(data))
+        self.assertEqual(mini_pruning.margin_score(data).tolist(), [-164, -73])
+
     def test_stability_uses_pv_and_effort(self):
         row = trace()
         self.assertTrue(stable(row))

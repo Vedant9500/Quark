@@ -168,6 +168,7 @@ const inline std::vector<std::string> KEYWORDS_SKIP = {
     "popcount",
     "has_single_bit",
     "countr_zero",
+    "bit_width",
     "byteswap",
     "rotl",
     "nnue",
@@ -369,7 +370,7 @@ inline std::string get_name(size_t index, bool nano)
 
 // Select the target before tokenization. A disabled outer branch must stay
 // disabled across nested #else directives (e.g. OB around the BMI2 code).
-inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool threats, bool teacher)
+inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool threats, std::string_view search)
 {
     std::set<std::string> enabled;
     if (nano) enabled.insert("QUARK_NANO");
@@ -377,7 +378,14 @@ inline std::string get_unified(bool nnue, bool nano, bool pext, bool bench, bool
     if (pext) enabled.insert("QUARK_PEXT");
     if (bench) enabled.insert("OB_MINI");
     if (threats) enabled.insert("QUARK_THREATS");
-    if (teacher) enabled.insert("QUARK_TEACHER");
+    if (search == "checks" || search == "prune" || search == "reduced")
+        enabled.insert("QUARK_CHECKS");
+    if (search == "prune" || search == "adaptive") enabled.insert("QUARK_PRUNE");
+    if (search == "adaptive") enabled.insert("QUARK_ADAPTIVE");
+    if (search == "reduced") enabled.insert("QUARK_REDUCED");
+    if (search == "teacher") enabled.insert("QUARK_TEACHER");
+    if (search == "effort") enabled.insert("QUARK_EFFORT");
+    if (search == "lmr") enabled.insert("QUARK_LMR");
     if (nnue) {
         enabled.insert("QUARK_NNUE");
         enabled.insert("OB_TABLES");
