@@ -153,6 +153,37 @@ struct Board {
             occupied ^= attackers_of_type & -attackers_of_type;
         }
 #else
+#ifdef QUARK_NNUE
+        // Lazy attack probing in value order avoids slider lookups when a
+        // pawn or knight already decides the capture sequence.
+        u64 occ = (colors[WHITE] | colors[BLACK]) ^ (1ull << from), sq = 1ull << to;
+        for (;;) {
+            u64 side_occ = colors[side] & occ, att;
+            i32 type;
+            if (att = (side ? nw(sq) | ne(sq) : sw(sq) | se(sq)) & pieces[PAWN] & side_occ) type = PAWN;
+            else if (att = attack(sq, 0, KNIGHT) & pieces[KNIGHT] & side_occ) type = KNIGHT;
+            else {
+                u64 b = attack(sq, occ, BISHOP);
+                if (att = b & pieces[BISHOP] & side_occ) type = BISHOP;
+                else {
+                    u64 r = attack(sq, occ, ROOK);
+                    if (att = r & pieces[ROOK] & side_occ) type = ROOK;
+                    else if (att = (b | r) & pieces[QUEEN] & side_occ) type = QUEEN;
+                    else if (att = attack(sq, 0, KING) & pieces[KING] & side_occ) type = KING;
+                    else break;
+                }
+            }
+            side ^= 1;
+            if ((threshold = VALUE[type] - threshold) < 0) {
+                side ^= type == KING && (((side ? nw(sq) | ne(sq) : sw(sq) | se(sq)) & pieces[PAWN] |
+                    attack(sq, 0, KNIGHT) & pieces[KNIGHT] | attack(sq, 0, KING) & pieces[KING] |
+                    attack(sq, occ, BISHOP) & (pieces[BISHOP] | pieces[QUEEN]) |
+                    attack(sq, occ, ROOK) & (pieces[ROOK] | pieces[QUEEN])) & occ & colors[side]);
+                break;
+            }
+            occ ^= att & -att;
+        }
+#else
         // Record the original colors masks
         u64 whites = colors[WHITE],
             blacks = colors[BLACK];
@@ -184,6 +215,7 @@ struct Board {
         // Restore the original colors masks
         colors[WHITE] = whites;
         colors[BLACK] = blacks;
+#endif
 #endif
 
         return side != stm;
@@ -501,8 +533,8 @@ struct Board {
 #endif
 #ifdef QUARK_NNUE
 #ifdef QUARK_THREATS
-        static EvalEntry cache[16384];
-        EvalEntry& memo = cache[hash % 16384];
+        static EvalEntry cache[524288];
+        EvalEntry& memo = cache[hash & 524287];
         if (hash && memo.signature == hash) {
             danger = memo.attacks;
 #ifdef QUARK_ADAPTIVE
@@ -522,6 +554,14 @@ struct Board {
                 ring = attack(us & pieces[KING], 0, KING), minors = 0, rooks = 0;
             controls[c] = cover | ring;
             twice[c] = cover & ring;
+#ifdef QUARK_T48
+            u64 ep = them & pieces[PAWN], ecov = c ? nw(ep) | ne(ep) : sw(ep) | se(ep),
+                safe = ~us & ~ecov, kzone = attack(them & pieces[KING], 0, KING), es = ecov;
+            es |= c ? es << 8 : es >> 8;
+            es |= c ? es << 16 : es >> 16;
+            es |= c ? es << 32 : es >> 32;
+            i32 mob[4]{}, katt = 0, mout = 0, rsemi = 0;
+#endif
             for (u64 men = us & ~pawns & ~pieces[KING]; men; men &= men - 1) {
                 i32 sq = LSB(men), t = board[sq] / 2;
                 u64 moves = attack(1ull << sq, occ, t);
@@ -529,6 +569,12 @@ struct Board {
                 controls[c] |= moves;
                 if (t < ROOK) minors |= moves;
                 if (t == ROOK) rooks |= moves;
+#ifdef QUARK_T48
+                mob[t - 1] += POPCNT(moves & safe);
+                katt += !!(moves & kzone);
+                if (t < ROOK) { i32 rr = c ? 7 - sq / 8 : sq / 8; mout |= rr >= 3 && rr <= 5 && (cover >> sq & 1) && !(es >> sq & 1); }
+                if (t == ROOK) { u64 fm = 0x0101010101010101ull << (sq & 7); rsemi |= (fm & pieces[PAWN]) && !(fm & pawns); }
+#endif
             }
             flags[c] = !!(cover & them & ~pieces[PAWN]) +
                        2 * !!(minors & them & pieces[ROOK]) +
@@ -536,6 +582,10 @@ struct Board {
                        8 * (POPCNT(us & pieces[BISHOP]) > 1) +
                        16 * !!(twice[c] & attack(them & pieces[KING], 0, KING)) +
                        32 * !!(controls[c] & them & ~pieces[PAWN]);
+#ifdef QUARK_T48
+            flags[c] += ((u64)((mob[0] >= 4) + 2 * (mob[1] >= 6) + 4 * (mob[2] >= 7) + 8 * (mob[3] >= 12) +
+                16 * mout + 32 * rsemi + 64 * (katt >= 2))) << 32;
+#endif
         }
         for (i32 c = 0; c < 2; c++) {
             u64 weak = controls[c] & colors[!c] & (~controls[!c] | (twice[c] & ~twice[!c]));
@@ -557,6 +607,9 @@ struct Board {
                 + 8 * (POPCNT(zone & controls[c]) >= 3) + 16 * !!(zone & controls[c] & ~twice[!c])
                 + 32 * (space > 0) + 64 * (space > 7) + 128 * !!(weak & ~controls[!c]);
             flags[c] += extra * 65536;
+#ifdef QUARK_T48
+            flags[c] += ((u64)(POPCNT(zone & controls[c] & ~twice[!c]) >= 2) * 128) << 32;
+#endif
         }
         // Quiet history needs the same opponent attack map.
         danger = controls[!stm];

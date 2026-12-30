@@ -54,12 +54,13 @@ int main(int argc, char *argv[])
 #endif
     bool threats = is_nnue && argc > 3 && std::string_view(argv[3]) == "threats";
     std::string_view search = threats && argc > 4 ? argv[4] : "";
+    bool t48 = threats && argc > 5 && std::string_view(argv[5]) == "t48";
     if (!search.empty() && search != "teacher" && search != "effort" && search != "lmr" &&
         search != "checks" && search != "prune" && search != "reduced" && search != "adaptive") {
         std::cerr << "Unknown Mini search variant\n";
         return 1;
     }
-    auto str = get_unified(is_nnue, nano, pext, is_bench, threats, search);
+    auto str = get_unified(is_nnue, nano, pext, is_bench, threats, search, t48);
 
     // Replace scores
     str = get_replaced_scores(str);

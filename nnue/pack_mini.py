@@ -13,13 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 LIMIT_BYTES = 32_768
 
 
-def engine_source(mode: str = "native", *, threats: bool = False, search: str = "") -> bytes:
+def engine_source(mode: str = "native", *, threats: bool = False, search: str = "", t48: bool = False) -> bytes:
     subprocess.run(["make", "minifier"], cwd=ROOT, check=True)
     args = ["./mini", "nnue", mode]
     if threats:
         args.append("threats")
     if search:
         args.append(search)
+    if t48:
+        args.append("t48")
     return subprocess.check_output(args, cwd=ROOT)
 
 
@@ -43,13 +45,14 @@ def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
     if bool(flags & 8) != uses_threats(meta):
         raise ValueError("Threat feature metadata does not match the network")
     if flags & 8:
-        if (flags != 12 or enc != 8 or shift != 10 or l1 != 16 or inputs != 768
+        t_rows = 48 if (flags & 64) else 32
+        if ((flags & ~112) != 12 or enc != 8 or shift != 10 or l1 != 16 or inputs != 768
                 or qa != 256 or out_shift != 32 or h > 256 or not 1 <= buckets <= 16):
             raise ValueError("Unsupported threat network layout")
         # Header, scales and biases, bucketed output, hidden layer, piece
-        # weights (32 unreachable pawn squares omitted) and 32 threat rows.
+        # weights (32 unreachable pawn squares omitted) and 32 or 48 threat rows.
         expected_size = (24 + 4 * h + buckets * (2 * l1 + 4) + 2 + 4 * l1
-                         + h * l1 + h * inputs // 2)
+                         + h * l1 + h * (inputs - 32 + t_rows) // 2)
         if len(raw) != expected_size:
             raise ValueError("Incorrect threat network payload size")
     if not h or any(k in actual and actual[k] != str(v) for k, v in expected.items()):
@@ -124,14 +127,31 @@ def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple
     if not custom:
         if b"nnue::evaluate(" not in source or b"nnue::load_file(" not in source:
             raise ValueError("Expected the NNUE minifier target")
-        runtime = (ROOT / "nnue/mini_eval.h").read_text()
-        runtime = strip_inactive_blocks(runtime, enc, l1, uses_threats(meta))
-        runtime = re.sub(r"//.*|#pragma once", "", runtime)
-        runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
-        defs = (
-            f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n"
-            f"#define NNUE_ENC {enc}\n#define NNUE_L1 {l1}\n#define NNUE_BUCKETS {buckets}\n"
-        )
+        use_rt = uses_threats(meta) and enc == 8 and l1 == 16 and shift == 10 and hidden % 32 == 0
+        if use_rt:
+            raw_len = len(lzma.decompress(net, format=lzma.FORMAT_ALONE))
+            runtime = (ROOT / "nnue/mini_rt.h").read_text()
+            runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
+            m_ed = re.search(r"^#define NNUE_EXT_DIV (\d+)$", meta, re.MULTILINE)
+            ed_def = f"#define NNUE_EXT_DIV {m_ed.group(1)}\n" if m_ed else ""
+            m_tr = re.search(r"^#define NNUE_THREAT_ROWS (\d+)$", meta, re.MULTILINE)
+            tr_def = f"#define NNUE_THREAT_ROWS {m_tr.group(1)}\n" if m_tr else ""
+            defs = (
+                f"#include<bits/stdc++.h>\n"
+                f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n"
+                f"#define NNUE_L1 {l1}\n#define NNUE_BUCKETS {buckets}\n"
+                f"#define NNUE_NET_RAW_BYTES {raw_len}\n{ed_def}{tr_def}"
+            )
+            source = source.replace(b"#include<bits/stdc++.h>\n", b"", 1)
+        else:
+            runtime = (ROOT / "nnue/mini_eval.h").read_text()
+            runtime = strip_inactive_blocks(runtime, enc, l1, uses_threats(meta))
+            runtime = re.sub(r"//.*|#pragma once", "", runtime)
+            runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
+            defs = (
+                f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n"
+                f"#define NNUE_ENC {enc}\n#define NNUE_L1 {l1}\n#define NNUE_BUCKETS {buckets}\n"
+            )
         source = defs.encode() + runtime.encode() + b"\n" + source
     src = min(
         (subprocess.run(
@@ -147,7 +167,7 @@ def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple
         'D=$(mktemp -d)\n'
         'trap \'rm -f "$D/e" "$D/n";rmdir "$D"\' EXIT\n'
         f'tail -c {len(src)+len(net)} "$0"|head -c {len(src)}|xz -dc|'
-        'g++ -O3 -std=c++23 -pthread -march=native -xc++ -o"$D/e" -\n'
+        'g++ -O3 -std=c++23 -march=native -xc++ -o"$D/e" -\n'
         f'tail -c {len(net)} "$0"|xz -dc >"$D/n"\n'
         'QUARK_NET="$D/n" "$D/e" "$@";exit\n'
     ).encode()
@@ -173,8 +193,9 @@ def main():
     meta = args.meta.read_text()
     if args.search and (args.src or not uses_threats(meta)):
         ap.error("Experimental searches require the standard Mini source and a threat network")
+    is_t48 = bool(re.search(r"^#define NNUE_THREAT_ROWS 48[ \t]*$", meta, re.MULTILINE))
     source = args.src.read_bytes() if args.src else engine_source(
-        args.mode, threats=uses_threats(meta), search=args.search)
+        args.mode, threats=uses_threats(meta), search=args.search, t48=is_t48)
     blob, launcher, code = pack(net, meta, source, custom=bool(args.src))
     total = len(blob)
     print(f"launcher={launcher} B + src_xz={code} B + net_xz={len(net)} B = {total:,} B (limit {args.limit:,} B)")

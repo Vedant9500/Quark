@@ -21,7 +21,7 @@
 #define FUTILITY_MARGIN 45
 #define FUTILITY_HISTORY_DIV 24
 #define FUTILITY_BASE 64
-#define SEE_MARGIN 57
+#define SEE_MARGIN 125
 #define DOUBLE_MARGIN 16
 #define TRIPLE_MARGIN 49
 #define QUIET_LMR_DIV 10240
@@ -306,9 +306,9 @@ struct Thread {
                 corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_WHITE] % CORRHIST_SIZE] / 131 +
                 corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_BLACK] % CORRHIST_SIZE] / 131 +
                 // Contcorrhist 1-ply
-                stack_conthist[ply + 3][0][0][0] / CONT_CORR_DIV +
+                (stack_conthist[ply + 3] != conthist[WHITE_PAWN] ? stack_conthist[ply + 3][0][0][0] / CONT_CORR_DIV : 0) +
                 // Contcorrhist 2-ply
-                stack_conthist[ply + 2][0][1][0] / 210;
+                (stack_conthist[ply + 2] != conthist[WHITE_PAWN] ? stack_conthist[ply + 2][0][1][0] / 210 : 0);
 
             // Use tt score as better eval
             if (tt.key && !excluded && tt.bound != tt.score < eval)
@@ -670,7 +670,12 @@ struct Thread {
                     is_pv -
 #endif
                     // History
-                    (is_quiet ? move_scores[i] / QUIET_LMR_DIV :
+                    (is_quiet ?
+#ifdef QUARK_NNUE
+                     0 :
+#else
+                     move_scores[i] / QUIET_LMR_DIV :
+#endif
                      nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] / CAPTURE_LMR_DIV) -
                     // Give check
                     !!child.checkers +
@@ -858,6 +863,13 @@ struct Thread {
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_PAWN] % CORRHIST_SIZE], bonus);
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_WHITE] % CORRHIST_SIZE], bonus);
             update_history(corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_BLACK] % CORRHIST_SIZE], bonus);
+#ifdef QUARK_NNUE
+            // The null-move sentinel is shared across unrelated positions.
+            if (stack_conthist[ply + 3] != conthist[WHITE_PAWN])
+                update_history(stack_conthist[ply + 3][0][0][0], bonus);
+            if (stack_conthist[ply + 2] != conthist[WHITE_PAWN])
+                update_history(stack_conthist[ply + 2][0][1][0], bonus);
+#else
 #ifdef OB_FULL
             // The null-move sentinel is shared across unrelated positions.
             if (stack_conthist[ply + 3] != conthist[WHITE_PAWN])
@@ -867,6 +879,7 @@ struct Thread {
 #else
             update_history(stack_conthist[ply + 3][0][0][0], bonus);
             update_history(stack_conthist[ply + 2][0][1][0], bonus);
+#endif
 #endif
         }
 
@@ -1009,6 +1022,10 @@ struct Thread {
                 if (depth > 1 && score < previous_score - 30) scale *= 1.5;
                 previous_score = score;
                 previous_move = root_move;
+                // Mate proven well within the horizon: play it now instead of
+                // burning the full budget re-proving a shorter mate.
+                if (score >= WIN && depth >= INF - score + 4)
+                    STOP = true;
                 if (time_up(LIMITS.hard) ||
                     (LIMITS.soft != UINT64_MAX && time_up(LIMITS.soft * scale)))
                     STOP = true;
@@ -1024,11 +1041,13 @@ struct Thread {
 #ifdef QUARK_NNUE
             // Allow more time after a score drop and less on a stable move.
             if (now() > TIME_START + TIME_SOFT * (2.1 - 1.4 * nodes_table[BEST_MOVE & 4095] / nodes) *
-                (1.18 - .105 * min(stable_moves, 5)) * clamp(1.0 + (previous_score - score) * .009, .72, 1.7))
+                (1.18 - .105 * min(stable_moves, 5)) * clamp(1.0 + (previous_score - score) * .009, .72, 1.7) ||
+                (score >= WIN && depth >= INF - score + 4))
                 STOP++;
             previous_score = score;
 #else
-            if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes))
+            if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes) ||
+                (score >= WIN && depth >= INF - score + 4))
 #ifdef QUARK_NANO
                 break;
 #else

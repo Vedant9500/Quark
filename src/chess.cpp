@@ -147,7 +147,11 @@ using HTable = i16[12][64];
 
 #define HIST_MAX 16384
 
+#ifdef QUARK_NNUE
+#define CORRHIST_SIZE 65536
+#else
 #define CORRHIST_SIZE 16384
+#endif
 
 #define STACK_SIZE 264
 
