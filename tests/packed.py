@@ -74,6 +74,20 @@ def check_mini(work, variant=None):
         assert count("perft", "3", "k3r3/8/8/8/1b6/8/8/4K3 w - - 0 1") == 263
         assert count("perft", "3", "8/3p4/8/k6R/8/8/8/K7 b - - 0 1") == 506
         nodes.append(count("bench"))
+        # Quiet candidate scoring must reject illegal moves and preserve check flags.
+        if variant in (None, "adaptive"):
+            rook = "7k/8/8/8/8/8/8/K2R4 w - - 0 1"
+            pinned = "k3r3/8/8/8/8/8/4R3/4K3 w - - 0 1"
+            quiet = subprocess.check_output(
+                [exe, "quiet"], input=f"{rook}\n\n{pinned}\n{rook}\n",
+                env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
+            )
+            choices = [{}, {}, {}]
+            for line in quiet.splitlines():
+                pos, move, delta, safe, check = line.split()
+                choices[int(pos)][move] = (int(delta), int(safe), int(check))
+            assert choices[0] == choices[2] and choices[0]["d1h1"][1:] == (1, 1)
+            assert "e2d2" not in choices[1] and "e2e8" not in choices[1] and "e2e3" in choices[1]
         # Repeat the first position to catch history or hash leaking across FENs.
         opening = Path("tests/openings.fen").read_text().splitlines()[0]
         promotion = "7k/P7/8/8/8/8/1K6/8 w - - 0 1"

@@ -729,3 +729,176 @@ randomized order on the Ryzen 7 7840HS. Default increased from 3.169 to
 3.402 million nodes/s (+7.4%). Adaptive increased from 3.119 to 3.330
 million nodes/s (+6.8%). These are medians on this processor. The
 benchmarks kept exactly 2,536,451 and 2,186,417 nodes respectively.
+
+## Ranking quiet root moves before search
+
+Can Mini spot a promising move before iterative deepening gives it any
+visits? I fitted a model to Stockfish dev `feb944e2` at 40,000 nodes
+using the same 50,000 training positions as the earlier experiments.
+To repeat the fit with NumPy and SciPy installed, run
+
+```sh
+make mini-bench
+OPENBLAS_NUM_THREADS=1 python3 scripts/mini_root.py nnue/build/dev-traces/data
+```
+
+The threat-network bench command `quiet` reads one FEN per line. It
+prints the zero-based position index, move in UCI notation, static
+evaluation change from the mover's perspective, whether the move passes
+static exchange evaluation at zero, and whether it gives check. This
+command adds no code to the packed engine.
+
+Mini generated 1,320,009 legal quiet moves. Of the training positions,
+39,315 had at least three quiet options and a quiet teacher choice.
+Each contributed one softmax loss. I clipped evaluation changes to
+±200 during fitting and used the full change for the integer ranking.
+The fitted score adds 147 for passing the exchange test and 71 for
+check. On 3,891 qualifying test positions, the teacher choice ranked
+in the top three 51.71% of the time, up from 43.23% for evaluation
+change alone. Tied scores share a rank.
+
+I tested two ways to give these moves more search time in Adaptive
+at `8735d87`. Both compute the ranking once at the root. From depth
+four, a quiet move normally reduced by at least two plies gets one
+ply back if its score is close enough to the highest quiet score.
+The broad cutoff of 100 included 46.94% of quiet moves before the
+depth and reduction tests. The narrow cutoff of 25 included 11.83%.
+
+| Measure | Adaptive | Within 100 | Within 25 |
+| --- | ---: | ---: | ---: |
+| Native launcher bytes | 31,765 | 31,880 | 31,878 |
+| Mean depth on 128 openings at 120k nodes | 14.02 | 13.91 | 13.90 |
+| Correct first moves on 1,000 puzzles at 30k | 924 | 919 | 924 |
+| Matches with Stockfish at 160k on 750 positions | 394 | 408 | 389 |
+| Stockfish move below 1% of visits on those 750 | 112 | 89 | 109 |
+| Matches on 3,322 quiet Stockfish choices at 40k | 1,532 | 1,539 | 1,534 |
+| Matches on 928 captures or promotions at 40k | 710 | 716 | 721 |
+| Stockfish move below 1% on those 4,250 combined | 651 | 612 | 659 |
+
+Mini had 40,000 nodes for both Stockfish comparisons. These counts
+use cumulative visits at the last completed iteration. The two sets
+of positions are disjoint. The narrow rule gained 13 matches on the
+larger set, 11 of them on captures or promotions. The improvement in
+ranking quiet moves translated to very few extra quiet choices.
+
+The broad rule found 33.Rc3 in the earlier example, spending 12,866
+visits on it instead of 60. But in
+`4r1k1/6p1/3p3p/2pP4/1r2N2n/4Q2P/R4N1q/2B2K1B b - - 0 34`,
+it reached depth 13 and chose 34...Qe5. Adaptive found 34...Rf8 at
+depth 12. The broad rule spent only 93 visits on Rf8, down from
+14,797. With a fresh 160,000 nodes per forced move Stockfish scored
+Qe5 at −363 cp and Rf8 at +18 cp for Black. The narrow rule kept
+Adaptive's choices in both examples.
+
+### Matches against Adaptive
+
+I used separate opening sets for each 800-game match at 1+0.01,
+reversing colors for each pair. All engines ran single-threaded, with
+12 games in parallel and some CPU time shared with other tests. I
+unpacked the native launchers once and verified openings, colors,
+terminations and decisive results against the PGNs. The approximate
+95% intervals use the standard error of the opening-pair scores.
+
+| Rule | Wins | Draws | Losses | Elo | Paired 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Within 100 | 145 | 474 | 181 | −15.65 | −30.98 to −0.37 |
+| Within 25, first set | 163 | 492 | 145 | +7.82 | −6.83 to +22.49 |
+| Within 25, second set | 161 | 455 | 184 | −9.99 | −25.13 to +5.11 |
+| Within 25, combined | 324 | 947 | 329 | −1.09 | −11.62 to +9.44 |
+
+The first positive estimate did not replicate. Neither ranking rule
+went into the playing engine. The bench command agreed with python-chess
+on all 132,527 quiet moves and check flags in the 5,000 test positions.
+
+## Expected cutoffs and evaluation corrections
+
+I screened 11 variations of late move reduction against Adaptive. The
+search predicts a cutoff at the child of a reduced probe. Ordinary
+zero-window searches alternate that prediction between parent and child.
+The size of the evaluation correction is the absolute difference between
+the raw network evaluation and its value after history adjustments,
+before substituting a transposition table score.
+
+Four settings went through a second comparison. Each changes the
+reduction by one ply on late quiet moves outside the principal variation,
+excluding positions in check, checking moves and nodes previously marked
+as principal variation nodes. The first two settings reduce more when
+a cutoff is expected. The third reduces less regardless of cutoff
+prediction. The last adds the requirement of a negative move score to
+the cutoff prediction.
+
+| Condition | Mean opening depth | Puzzle starts | Validation matches | Teacher below 1% |
+| --- | ---: | ---: | ---: | ---: |
+| Adaptive | 14.16 | 924 | 2,121 | 687 |
+| Expected cutoff, correction below 40 | 14.16 | 926 | 2,121 | 718 |
+| Expected cutoff, correction below 16 | 14.23 | 927 | 2,104 | 711 |
+| Correction at least 48 | 14.24 | 921 | 2,125 | 690 |
+| Expected cutoff, correction below 24, negative score | 14.28 | 927 | 2,122 | 686 |
+
+The second comparison used 128 openings at 130k nodes, 1,000 puzzles
+at 30k and the remaining 4,200 validation positions at 16k. Stockfish
+used 40k. The last rule fit in 31,811 bytes. It preserved agreement
+on average, with 183 newly matched choices and 182 lost matches.
+
+### Where the saved nodes went
+
+I counted visits inside the last rule's eligible branches, including
+re-searches. I counted only completed branches and excluded nested
+ones from the visit totals. With the counters enabled the per-depth
+profiles matched the uninstrumented versions exactly. Both engines
+spent 16,640,000 nodes across the openings.
+
+| Completed branches | Adaptive | Cutoff rule |
+| --- | ---: | ---: |
+| Visits inside eligible branches | 838,787 | 676,649 |
+| Share of total visits | 5.04% | 4.07% |
+| Visits inside all non-checking, non-PV reduced quiet branches | 6,489,447 | 6,453,196 |
+| Visits in their initial probes that failed low | 5,028,657 | 4,987,645 |
+
+The two counters use different boundaries. The first includes moves
+whose normal reduction is zero. The second includes only positive
+reductions, across all move scores and correction sizes. An initial
+probe that fails low still provides information needed for pruning.
+Treating every such visit as waste would overstate the opportunity.
+
+For a broader look I split the reduced probes by expected cutoff, move
+score, evaluation correction and whether the probe reached beyond
+quiescence. In Adaptive, one group accounted for 1,164,793 visits in
+failed probes, or 7.00% of the total budget. These moves had a negative
+score, no predicted cutoff and at least one ply of regular search left
+after reduction. Just 1,134 of 531,065 outermost completed branches
+in that group eventually cut off. This gives us a group to investigate.
+It cannot tell us how many cutoffs a shallower search would miss.
+
+### Fixed-depth check
+
+The median paired cost of reaching depth 12 on an opening fell 0.41%
+with the cutoff rule. Yet the total across those same openings rose
+1.42%. I therefore stopped all four builds immediately after depth 12
+on every position. These totals include aspiration retries and exclude
+the cost of evaluating quiet candidates before search.
+
+| Build | Nodes on 1,878 positions | Change | Puzzle starts out of 1,000 | Stockfish matches out of 750 |
+| --- | ---: | ---: | ---: | ---: |
+| Adaptive | 44,677,663 | | 920 | 398 |
+| Within 100 | 45,414,234 | +1.65% | 915 | 414 |
+| Within 25 | 44,730,832 | +0.12% | 913 | 409 |
+| Expected cutoff, correction below 24, negative score | 44,790,154 | +0.25% | 918 | 399 |
+
+The totals give each node the same weight, so expensive positions
+matter more. With 5,000 paired bootstrap resamples of the openings,
+the approximate 95% interval for the change in total opening nodes
+with the cutoff rule ran from −4.29% to +7.80%. These measurements
+leave room for a small gain or loss.
+
+In a fourth match on another 400 opening pairs, the cutoff rule won
+164, drew 469 and lost 167 at 1+0.01. That gives **−1.30 Elo** against
+Adaptive, with an approximate paired 95% interval from −16.15 to
++13.54. These games cannot establish that the strengths are equal.
+
+After the matches I timed depth 12 on the 128 openings, with one
+warmup per engine and six pairs in randomized order. Each run had to
+reproduce its saved profile. The cutoff build took longer in all six
+pairs. Median elapsed time rose from 1.512 to 1.563 seconds (+3.4%).
+I kept Adaptive unchanged. A smaller share of visits in the targeted
+branches did not yield a cheaper search overall on this machine.

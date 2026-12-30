@@ -13,6 +13,7 @@ from mini_fit_tree import Dataset, extract
 from mini_refine import stable
 from mini_lmr import packed_rule, parse
 import mini_pruning
+import mini_root
 
 
 def trace():
@@ -26,6 +27,23 @@ def trace():
 
 
 class MiniTreeTest(unittest.TestCase):
+    def test_root_ranking_groups_and_gradient(self):
+        rows = ["0 e2e4 5 1 0", "0 g1f3 5 1 0", "0 d2d4 -8 0 0",
+                "1 b1c3 9 1 0", "1 g1f3 4 0 1", "1 e2e3 6 0 0"]
+        self.assertEqual(list(mini_root.groups(rows, ["e4d5", "e4d5"])), [])
+        with self.assertRaises(ValueError):
+            list(mini_root.groups(rows + rows[:1], ["e2e4", "g1f3"]))
+        data = np.concatenate(list(mini_root.groups(rows, ["e2e4", "g1f3"])))
+        x, y = data[:, :3], data[:, 3]
+        self.assertEqual(mini_root.coverage(x[:, 0], y, np.array([3, 3])), [.5, 1, 1])
+        w = np.array([.02, .2, .1])
+        args = x, y, np.array([0, 3]), np.repeat([0, 1], 3)
+        _, grad = mini_root.objective(w, *args)
+        for delta, g in zip(np.eye(3) * 1e-5, grad):
+            estimate = (mini_root.objective(w + delta, *args)[0] -
+                        mini_root.objective(w - delta, *args)[0]) / 2e-5
+            self.assertAlmostEqual(g, estimate, places=6)
+
     def test_reduced_probe_and_integer_boundary(self):
         # A safe escape at depth eight needs four bits of prior effort.
         output = """0 1 25 4 e2e4

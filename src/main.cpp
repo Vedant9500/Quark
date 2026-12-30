@@ -253,6 +253,42 @@ i32 main() {
 
 #ifdef OB_MINI
 #ifdef QUARK_NNUE
+#ifdef QUARK_THREATS
+    // One row per legal quiet root move for scripts/mini_root.py. Keep
+    // the teacher labels out of the engine and evaluate each move once.
+    if (argc > 1 && string(argv[1]) == "quiet") {
+        string line;
+        while (getline(cin, line)) {
+            if (line == "") continue;
+            stringstream fen(line);
+            BOARD.from_fen(fen);
+            i32 moves[MAX_MOVE], count = BOARD.movegen(moves, TRUE);
+            u64 attacks;
+#ifdef QUARK_ADAPTIVE
+            i32 pressure;
+            i32 parent = BOARD.eval(attacks, pressure);
+#else
+            i32 parent = BOARD.eval(attacks);
+#endif
+            for (i32 k = 0; k < count; k++) {
+                i32 move = moves[k];
+                if (!BOARD.quiet(move)) continue;
+                Board child = BOARD;
+                if (child.make(move)) continue;
+#ifdef QUARK_ADAPTIVE
+                i32 value = -child.eval(attacks, pressure);
+#else
+                i32 value = -child.eval(attacks);
+#endif
+                cout << profile_index << " ";
+                print_move(move);
+                cout << " " << value - parent << " " << BOARD.see(move, 0) << " " << !!child.checkers << '\n';
+            }
+            profile_index++;
+        }
+        return 0;
+    }
+#endif
     // Compare search width with a cold table and fresh histories for each FEN.
     if (argc > 2 && string(argv[1]) == "profile") {
         stringstream limit(argv[2]);
