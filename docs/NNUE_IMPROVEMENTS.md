@@ -366,44 +366,140 @@ None of the 12 classic additions beat `ae5f8e8` after 800-game replication (`0.5
 
 Quark Mini's existing ordering/search stack (`qhist[2][2][2][4096]` + 1/2/4-ply `conthist` + MVV + `nhist` + SEE + direct-check bonus + `0` quiet LMR history + symmetric malus + `CORRHIST_SIZE=65536` + `EvalCache=512k` + `SEE_MARGIN=125`) is already at a sharp local optimum; future gains should target fresh clean `AV`-like training data or an AV-weighted distillation teacher rather than more classic search tweaks.
 
-## 6. Dec 30, 2026 Curated Data, Teacher Distillation & Time Management (`~+280 Elo` vs Dec 27 Base)
+## 7. Dec 30, 2026 Curated Data, Teacher Distillation & Time Management (`~+280 Elo` vs Dec 27 Base)
 
-### Fresh Curated Datasets Built (on `/mnt/games/`)
-- **64.2M unique quiet `AV` rows**: 21 original shards (`25.4M`) + 33 freshly converted `Ramora0/chess-av-mates` shards (`64..162`, `38.8M`) + held-out `val_av_fresh.part` (shard `163`, `376,605` rows).
-- **6.57M curated `depth >= 20` Stockfish rows** (`/mnt/games/quark-train-curated-ltb/ltbc_00000..00005.part`): deduplicated from `14.99M` raw `linn-trackb/hf` rows (**44.7% duplicates dropped!**), `|cp| <= 1200`, `cp == 0` downsampled (`15%` keep for `pc <= 16`, `40%` for `pc > 16`), plus held-out `val_ltb_curated.part` (`132,641` rows from `data_0019`).
-- **Cross-calibration on `4,455` exact overlapping boards** (`7.05M` `AV` vs `6.57M` `ltbc`):
-  - Middlegames/openings (`pc 21–32`, `n=4,255`): `corr = 0.973–0.979`, median `|diff| = 17–18 cp`, `mean(av - lt) = +10 cp`.
-  - Endgames (`pc 2–10`, `n=188`): `corr = 0.677`, `mean(av - lt) = +83.8 cp`, `lt == 0` in **54.3%** (e.g., `+433` in `AV` on a 4-piece dead draw scored `0` in `LTB`).
+> **Key takeaway of this session:** Static quiet-position MSE/MAE on `AV` and `LTB` reached complete Elo saturation on `H=128, T=32` (3,000 games, all flat or negative despite `−2.65 cp` MAE drop). Switching to real-game time-management and endgame-scaling ablations immediately produced a verified, zero-bloat win (**+13.90 Elo at both `1+0.01` and `2+0.02`, +12.64 pooled over 2,200g, LOS 99.74%, 0 timeouts, −222 B packed**).
 
-### Curated Data & Distillation Results (Static MAE Dropped, Elo Stayed Flat)
-Added `--loss-pow` (gradient-normalized at `|err|=0.05`), `--extra-ltb-dir`, `--ltb-mult`, `--val-ltb`, `--cp-max`, `--select-on`, `--unfreeze-scales`, and `--from-scratch` to `nnue/train_warm.py`, `nnue/train_teacher.py`, and `nnue/train_distill.py`.
-- **Curated `H=512, T=32, L1=32, b16` teacher** (`71M` rows, 90/10 `AV+ltbc`): `ALL=0.004639`, `HF=0.007113`, `old_AV=0.002363`, **`FRESH_AV=0.002392 (58.10 cp)`**, **`LTBC=0.004272 (67.73 cp)`** (−11.64 cp vs `fin_avonly`, −28.5% `old_AV` MSE vs the old HF+AV teacher).
-- **`loss_pow=2.0` beat `2.5`** on every validation metric and compressed ~1.6 KB smaller.
-- **`dist4_scratch_h160`** hit `30,457 B` at `ep0` (cancelled).
-- **3,000 games vs `fin_avonly` (`1+0.01`, `Hash=8`, disjoint `8moves_v3.pgn` openings)**:
+### 7.1 Research Findings Applied
+- **Stockfish `nnue-pytorch` & Bullet power loss (`pow = 2.5–2.6`):** Theoretically tolerates tiny ±15 cp label noise while penalizing big eval blunders harder. Implemented `--loss-pow` in `nnue/train_warm.py` with gradient-scale normalization matched to MSE at `|err| = 0.05` (`c_norm = (2/p) * 0.05^(2-p)`, i.e. `3.578×` at `p = 2.5`) so compression-aware TV/L1 regularization weights transfer without crushing weights to zero. *Measured result:* `pow = 2.0` beat `2.5` on every val metric and compressed ~1.6 KB smaller.
+- **`Ramora0/chess-av-mates` (`AV`) format:** Derived from DeepMind's *"Grandmaster-Level Chess Without Search"* (SF16 ~50 ms/move WDL), inverted via Lichess's constant `cp = round(log(p_win / (1 - p_win)) / 0.00368208)` (`1 / 0.00368208 = 271.59`). Labels are **STM perspective** (flip board `sq^56, col^1` for Black, keep `cp` sign).
+- **`Lichess/chess-position-evaluations` (`linn-trackb/hf`, `LTB`) format:** Community-evaluated positions (`depth >= 20`, median `13.1M` nodes, Syzygy-exact endgames). Labels are **White perspective** (**must negate `cp` when `stm == 'b'`**). Shards are ordered by eval batch, so `data_0019` is draw-heavier than `data_0008..0018`.
+- **Symmetry check:** Both color-flip and horizontal file-mirror (`wm = 0 if file >= 4 else 7`) symmetry are already exact by construction in Quark Mini's mirrored king-relative `768`-feature architecture with shared W/B weights — external flip augmentation is redundant.
+- **Disk constraint:** `/mnt/data` only has ~6.3 GB free; always keep datasets under `/mnt/games/` (~85 GB free).
 
-| Model | `net_xz` | `FRESH_AV` MSE (MAE) | `LTBC` MSE (MAE) | Elo vs `fin_avonly` (600g) |
-| --- | ---: | --- | --- | ---: |
-| `fin_avonly` | 24,916 B | 0.003253 (69.74 cp) | 0.004696 (72.71 cp) | baseline |
-| `curA` (64M pure `AV`, `pow=2.0`) | 24,248 B | **0.003068 (67.09 cp)** | 0.004828 (73.54 cp) | −0.58 ± 18.42 (LOS 47.5%) |
-| `curD` (90/10 `AV+ltbc`, `pow=2.0`) | 24,337 B | 0.003100 (67.28 cp) | **0.004656 (71.36 cp)** | −0.58 ± 17.78 (LOS 47.5%) |
-| `curB0` (64M `AV`, `pow=2.5` ep0) | 25,437 B | 0.003143 (68.85 cp) | 0.004874 (75.45 cp) | −1.74 ± 16.34 (LOS 41.7%) |
-| `dist1_warm_b16` (curated teacher, frozen `s_q`) | 24,032 B | 0.003104 (67.65 cp) | 0.004937 (74.81 cp) | −11.01 ± 18.40 (LOS 12.0%) |
-| `dist2ep1` (curated teacher, unfrozen `s_q`, `b16`) | 25,539 B | 0.003112 (67.23 cp) | 0.004863 (73.82 cp) | −8.11 ± 18.65 (LOS 19.7%) |
+### 7.2 Dataset Curation & Audit Tables (stored on `/mnt/games/`)
+- **64.2M unique quiet `AV` rows:** 21 original shards (`25.4M`, `/mnt/games/quark-train/av_00000..00020.part`) + 33 freshly converted shards (`38.8M`, `/mnt/games/quark-train-av2/avf_00000..00032.part` from shards `64..162`, bit-exact verified vs `av_00000.part` 127/127) + held-out `val_av_fresh.part` (shard `163`, `376,605` rows).
+- **6.57M curated `depth >= 20` Stockfish rows** (`/mnt/games/quark-train-curated-ltb/ltbc_00000..00005.part`): filtered from `14.99M` raw `data_0008..0018` rows (`|cp| <= 1200` dropped `167,572`; `cp == 0` downsampled to `15%` keep for `pc <= 16` / `40%` for `pc > 16` dropped `1,559,387`; global 64-byte board dedup dropped **`6,691,310` — 44.7% duplicates**). Held-out `val_ltb_curated.part` (`132,641 / 306,790` rows from `data_0019`).
 
-**Key lesson:** Further lowering static quiet-position MAE on the same `H=128, T=32` architecture has hit complete Elo saturation. Real evaluation gains from here likely require **self-play / DAgger positions blended with game WDL** or **new high-signal threat features** (rows `19–21`/`28–29` have mean `|w|` of only `0.35–0.50`, while `ft` has `7.34%` weights clipped at `±7`).
+| Dataset | Rows | `cp==0` | `\|cp\|` p25/p50/p75/p90/p99 | `\|cp\|>600` | Unique | `n_mean` | `pc 2-5 / 6-9 / 26-29 / 30-32` |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| `val_av` (old) | 122,103 | 1.26% | 71 / 218 / 496 / 685 / 1183 | 15.60% | 100.00% | 21.73 | 1.6 / 5.3 / 21.8 / 15.3 |
+| `val_av_fresh` | 376,605 | 1.45% | 72 / 225 / 506 / 697 / 1216 | 16.27% | 99.94% | 21.40 | 2.4 / 6.0 / 21.4 / 15.1 |
+| `av_00000` | 1,230,335 | 1.29% | 71 / 217 / 494 / 682 / 1185 | 15.38% | 100.00% | 21.70 | 1.8 / 5.2 / 21.7 / 15.5 |
+| `avf_00000` | 1,168,249 | 1.34% | 71 / 221 / 499 / 688 / 1194 | 15.72% | 100.00% | 21.56 | 2.0 / 5.5 / 21.5 / 15.3 |
+| `val_hf` (old) | 112,385 | 9.75% | 20 / 69 / 228 / 479 / 1459 | 5.40% | 100.00% | 22.45 | 1.6 / 5.1 / 25.3 / 17.7 |
+| `val_ltb_d20` (raw) | 306,790 | **31.68%** | 0 / 19 / 81 / 227 / 648 | 1.39% | **52.42%** | 19.58 | 3.8 / 10.3 / 18.4 / 11.4 |
+| `val_ltb_curated` | 132,641 | 11.62% | p50=40 / p90=309 / max=1198 | — | 100.00% | 21.79 | — |
+| `ltbc_00000` (curated) | 1,200,000 | 3.45% | 41 / 161 / 409 / 594 / 973 | 9.65% | 100.00% | 21.27 | 0.9 / 4.9 / 20.8 / 12.0 |
 
-### Verified Time-Management Win (`src/main.cpp`, `src/search.cpp`, `−222 B` packed!)
-Screening (`400g` `0.5+0.005`), `800g` `1+0.01` replications, and direct multi-TC proofs on `fin_avonly`:
-- **Removed noisy score-drop clamp** (`clamp(1.0 + (previous_score - score) * .009, .72, 1.7)`) and dead `previous_score` under `#ifdef QUARK_NNUE` (**+18.26 ± 13.60**, 800g `1+0.01`, **LOS 99.58%**, PairsRatio `1.44`; `+20.9` screen `400g` `0.5+0.005`, LOS `97.61%`). Kept `stable_moves` (`rep_noextra` dropped to `+4.78 ± 13.86`).
-- **Tuned `TIME_SOFT` to `remaining / 16 + increment * 9 / 10`** (`u16_o9`, replacing `u/31 + o*3/5`; `stable_moves` and node-effort scaling lowered effective soft spend by ~`0.70×`).
-- **Endgame scaling kept at `(145 + 4*pc)/240`**: `scale_flat` (`240/240`) lost `−5.21`, `scale_steep` (`115+5*pc`) was flat at `1+0.01` (`+0.87 ± 14.85`, 800g), and `scale_xsteep` (`80+6*pc`) lost `−9.56 ± 13.87` (800g).
-- **Direct, un-chained `u16_o9` proofs vs original `fin_avonly` (0 timeouts across all 3 TCs!)**:
+**Material-balance calibration (`slope cp/pawn` for `|mat| <= 5` and STM tempo at `mat = 0`):**
+- `AV_old` / `AV_fresh`: `mat=-3: -405/-417`, **`mat=0: +32.3/+25.5` (std `149–151`)**, `mat=+3: +477/+478`, **`slope = 135.8–138.8 cp/pawn`**.
+- `LTB_curated`: `mat=-3: -375`, **`mat=0: +12.0` (std `196`)**, `mat=+3: +405`, **`slope = 125.2 cp/pawn`**.
+- `HF_old`: `mat=-3: -353`, `mat=0: +8.4` (std `249`), `mat=+3: +302`, `slope = 110.6 cp/pawn` (bimodal tails in `pc 2–8`: med `5`, mean `452`).
+
+**Cross-calibration on `4,455` exact overlapping boards** (`7.05M` `AV` vs `6.57M` `ltbc`):
+- Overall: `corr = 0.9137`, `slope lt/av = 0.873`, `mean(av - lt) = +13.3 cp`, `med |diff| = 17.0 cp`, `WDL MSE = 0.000980` (~3.3× tighter than `H=128`'s error floor).
+- Middlegames (`pc 21–28`, `n=926`): **`corr = 0.9788`**, `mean(av - lt) = +9.9 cp`, `med |diff| = 18.0 cp`, `lt==0: 1.8%`.
+- Openings (`pc 29–32`, `n=3,329`): **`corr = 0.9734`**, `mean(av - lt) = +10.4 cp`, `med |diff| = 17.0 cp`, `lt==0: 1.9%`.
+- Endgames (`pc 2–10`, `n=188`): **`corr = 0.6768`**, **`mean(av - lt) = +83.8 cp`**, **`lt==0: 54.3%`** — `AV` frequently hallucinated huge scores on tablebase draws (e.g., `+433` on a 4-piece dead draw scored `0` in `LTB`).
+- Big disagreements (`|av - lt| > 150 cp`): `48 / 4,455` (`1.08%`), of which `11` are `lt == 0` exact draws and `25` are `|lt| > |av|` deeper tactical finds.
+
+### 7.3 Quantization Clipping & Threat-Row Diagnostics
+Audited on `fin_avonly`, `curA`, and `curD` (`H=128, T=32, ed=2`):
+- **Scale saturation:** `s_q` stayed frozen at `base_h96` values (`min/p10/p50/p90/max = 7,014 / 9,976 / 14,697 / 24,105 / 37,162`, `l1_s = 3,264`). **`ft_weight` clipped at `±7` on `7.00–7.34%` of entries** (`l1_weight`: `4.86–6.03%`, `ext_weight`: `2.15–2.22%`), while `out_mul` rose `+13%` (`8,335 → 9,386 / 9,428`). Dead neurons: only `2 / 128` (`ft` and `l1`).
+- **32 threat row mean `|w|` (% clipped at `±7`) on `curD`:**
+  - `0–7` (core threats A): `1.84(3%)  2.11(7%)  2.05(7%)  1.34(4%)  0.75(0%)  0.70(0%)  0.93(1%)  1.27(3%)`
+  - `8–15` (core threats B): `1.95(5%)  1.95(5%)  2.21(9%)  1.31(2%)  0.88(2%)  0.73(1%)  0.88(0%)  1.38(3%)`
+  - `16–23` (`ext2` A): `1.00(2%)  1.38(1%)  1.06(2%)` **`0.48(0%)  0.43(0%)  0.35(0%)`** `0.70(0%)  0.95(1%)`
+  - `24–31` (`ext2` B): `0.92(1%)  2.09(5%)  1.03(2%)` `0.77(2%)` **`0.50(0%)  0.37(0%)`** `0.85(0%)  1.04(2%)`
+  - Rows **`19/27`** (`>=3` king-ring attackers), **`20/28`** (undefended king-ring attack), and **`21/29`** (`mobility > 0`, fires ~50% of the time with low signal) are severely under-utilized (`0.35–0.50`, `0%` clipped), while rows `0–2`, `8–10`, and `17/25` (advanced passed pawn) are `1.38–2.21` (`5–9%` clipped).
+- **Exact packing overhead:** `launcher = 232 B + src_xz = 6,802–6,825 B` → max `net_xz ≈ 25,711 B` under `32,768 B`. Note that the engine's material-dependent scaling in `src/board.cpp:626` (`score * (145 + 4 * pc) / 240`, `0.67×` at `pc=4` → `1.14×` at `pc=32`) is applied after `nnue::evaluate` and partially damps `AV`'s inflated endgame scores.
+
+### 7.4 Complete Training & Distillation Matrix (RTX 4060)
+Upgraded `nnue/train_warm.py` (`--loss-pow`, `--extra-ltb-dir`, `--ltb-mult`, `--no-old-av`, `--val-ltb`, `--cp-max`, `--scale-cp`, `--eval-every`, `--select-on`), `nnue/train_teacher.py` (`--num-threats 32`, `--av-only`, `--extra-av-dir`, `--extra-ltb-dir`, `--val-fresh`, `--val-ltb`), and `nnue/train_distill.py` (`--unfreeze-scales` smooth `log_ds_ft`/`log_ds_l1`, `--from-scratch`, `T=32`, `b16`).
+
+- **Teacher baseline:** `teacher_curated_h512_t32_b16.pt` (71M rows, 90/10 `AV+ltbc`, 3 ep, 7.5 min):
+  `ALL=0.004639 (65.75)`, `HF=0.007113`, `old_AV=0.002363` (**−28.5% vs old HF+AV teacher's `0.003306`**), **`FRESH_AV=0.002392 (58.10 cp, −11.64 cp vs fin_avonly)`**, **`LTBC=0.004272 (67.73 cp, −4.98 cp)`**.
+
+| Run | Arch / Data / Recipe | `net_xz` | `HF` MSE | `old_AV` MSE | `FRESH_AV` MSE (MAE) | `LTBC` MSE (MAE) | Elo vs `fin_avonly` (`600g`, `1+0.01`) |
+| --- | --- | ---: | --- | --- | --- | --- | ---: |
+| `base_h96` | `H=96, T=32, b8, ed=4` (Dec 28) | 22,739 B | 0.007323 | 0.003419 | 0.003479 (71.73) | 0.004664 (71.78) | — |
+| `h128_ed2_fit` | `H=128, T=32, b8, ed=2` (`HF+AV`) | 24,922 B | 0.007020 | 0.003605 | 0.003705 (74.00) | 0.004635 (71.83) | — |
+| `fin_avonly` | `H=128, T=32, b8, ed=2` (25M `AV`) | 24,916 B | 0.007425 | 0.003201 | 0.003253 (69.74) | 0.004696 (72.71) | **baseline** |
+| `ltb20_ep0` | 25M `AV` + raw `LTB d>=20` | 24,857 B | 0.007349 | 0.003223 | 0.003276 (69.83) | 0.004581 (71.39) | +6.37 ± 16.25 (LOS 77.9%) |
+| `ltb20_best` | 25M `AV` + raw `LTB d>=20` | 25,131 B | 0.007358 | 0.003316 | 0.003363 (70.78) | **0.004501 (70.07)** | −7.53 ± 16.17 (LOS 18.0%) |
+| `curA` | 64M pure `AV`, `pow=2.0`, `tv=2.2e-3` | 24,248 B | 0.008092 | 0.003026 | **0.003068 (67.09)** | 0.004828 (73.54) | **−0.58 ± 18.42** (`135/329/136`, LOS 47.5%) |
+| `curD` | 64M `AV` + 6.6M `ltbc` (90/10), `pow=2.0` | 24,337 B | 0.007925 | 0.003053 | 0.003100 (67.28) | **0.004656 (71.36)** | **−0.58 ± 17.78** (`136/327/137`, LOS 47.5%) |
+| `curB0` | 64M pure `AV`, `pow=2.5` (ep0) | 25,437 B | 0.007851 | 0.003110 | 0.003143 (68.85) | 0.004874 (75.45) | **−1.74 ± 16.34** (`117/363/120`, LOS 41.7%) |
+| `curB` (ep1) | 64M pure `AV`, `pow=2.5` | 25,893 B* | 0.008002 | 0.003055 | 0.003089 (68.11) | 0.004896 (75.52) | over budget |
+| `curC` | 82/18 `AV+ltbc`, `pow=2.5` | 26,726 B* | 0.007609 | 0.003110 | 0.003157 (68.76) | 0.004605 (72.65) | over budget |
+| `curE` | 64M pure `AV`, `tv=1.2e-3`, 3 ep | 26,623 B* | 0.008267 | **0.003014** | **0.003050 (67.21)** | 0.004924 (74.62) | +2.4 KB for +0.09 cp MAE (saturated) |
+| `curF` | 90/10 `AV+ltbc`, `b8`, `tv=1.2e-3`, 3 ep | 27,044 B* | 0.007840 | 0.003026 | 0.003069 (67.18) | 0.004682 (72.06) | over budget |
+| `curG` | 82/18 `AV+ltbc`, `b8`, `tv=1.2e-3`, 3 ep | 27,557 B* | 0.007707 | 0.003088 | 0.003136 (67.89) | 0.004574 (70.73) | over budget |
+| `curH` | 90/10 `AV+ltbc`, **`b16`**, `tv=1.2e-3`, 3 ep | 27,226 B* | 0.007870 | **0.003017** | **0.003050 (66.99)** | 0.004722 (72.74) | `b16` beat `b8` (`curF`) for only +182 B |
+| `dist1_warm_b16` | curated teacher, `α=0.85`, frozen `s_q` | **24,032 B** | 0.008273 | 0.003071 | 0.003104 (67.65) | 0.004937 (74.81) | **−11.01 ± 18.40** (`136/309/155`, LOS 12.0%) |
+| `dist2ep1` | curated teacher, `α=0.85`, **unfrozen `s_q`**, `b16` | 25,539 B | 0.008286 | 0.003074 | 0.003112 (67.23) | 0.004863 (73.82) | **−8.11 ± 18.65** (`126/334/140`, LOS 19.7%) |
+| `dist2` (ep2) | curated teacher, unfrozen `s_q`, `b16` | 25,733 B* | 0.008132 | 0.003036 | 0.003072 (67.02) | 0.004798 (73.57) | beat `dist1` on all 4 val sets |
+| `dist3_scratch_b16` | from-scratch `H=128, b16`, unfrozen `s_q` | 27,827 B* | 0.008437 | 0.003129 | 0.003165 (67.94) | 0.004918 (74.19) | over budget |
+| `dist4_scratch_h160` | from-scratch `H=160, b16`, unfrozen `s_q` | 30,457 B* (ep0) | 0.008785 | 0.003407 | 0.003428 (71.68) | 0.005051 (75.27) | cancelled |
+
+*\*Exceeds the `~25,711 B` `net_xz` budget for `32,768 B` packed.*
+
+**Key training lessons:**
+1. **Static MAE ≠ Elo on this architecture:** 3,000 games (`curA`, `curD`, `curB0`, `dist1`, `dist2ep1`) all landed flat or negative vs `fin_avonly` despite cutting `FRESH_AV` by up to `−2.65 cp` MAE (`−5.7%` MSE).
+2. **Distillation increases compressibility** (`dist1` dropped to `23,916 B` at `ep2` with `preset=9e,lc=2,lp=0,pb=1`), and **unfreezing `s_q` (`log_ds_ft`/`log_ds_l1`)** strictly dominated frozen `s_q` on all 4 validation sets (`HF`, `old_AV`, `FRESH_AV`, `LTBC`).
+3. **`H=128` is capacity-saturated, not byte-saturated:** Relaxing reg (`curE` vs `curA`) spent `+2.4 KB` for only `0.09 cp` MAE (`67.09 → 67.00 cp`).
+4. **Never rely on chained Elo estimates:** Adding sequential TM steps (`+18.3 + +17.4 + +10.4`) overstated the true gain by `>3×`; direct un-chained proofs measured `+13.90 ± 12.49`.
+
+### 7.5 PGN Analysis & Complete Time-Management / Scaling Experiments
+**3,000-game PGN audit (`fin_avonly` at `1+0.01`, `8moves_v3.pgn`):**
+- Terminations: `adjudication 1,920 (64.0%)`, `normal 1,072 (35.7%)`, `time forfeit 8 (0.3%)` — almost zero flag risk, meaning `remaining / 31` left large unused clock.
+- Ply counts p10/p25/p50/p75/p90: decisive `[78, 96, 121, 151, 198]`, draw `[77, 95, 120, 152, 197]`.
+- Effective time spend diagnosis: `stable_moves` (`0.655×` at `d >= 5`) × node-effort fraction (`~0.84×` when `frac ~ 0.90`) reduced effective soft budget by `~0.70×`, so `u/31` effectively played at `~remaining/44`.
+
+**Round A — Screening (`400g`, `0.5+0.005`, vs `base_tm`):**
+
+| Variant | Change | Score (`400g`) | Approx Elo | LOS | PairsRatio |
+| --- | --- | --- | ---: | ---: | ---: |
+| `tm_nodedrop` | drop `clamp(1.0+(F-e)*.009,.72,1.7)` | **212.0/400 (53.00%, 103/218/79)** | **+20.9** | **97.61%** | **1.33** |
+| `tm_31_inc8` | `u/31 + o*4/5` | 206.5/400 (51.62%, 96/221/83) | +11.3 | 85.25% | 1.23 |
+| `scale_steep` | `(115+5*pc)/240` | 206.0/400 (51.50%, 87/238/75) | +10.4 | 84.37% | 1.21 |
+| `tm_nostab` | drop `(1.18-.105*min(d,5))` | 204.0/400 (51.00%, 91/226/83) | +7.0 | 72.93% | 1.14 |
+| `tm_24_inc8` | `u/24 + o*4/5` | 203.0/400 (50.75%, 85/236/79) | +5.2 | 68.80% | 1.04 |
+| `scale_mild` | `(190+2*pc)/240` | 202.5/400 (50.62%, 88/229/83) | +4.3 | 67.27% | 1.06 |
+| `tm_42_inc8` | `u/42 + o*4/5` | 199.5/400 (49.88%, 85/229/86) | −0.9 | 46.76% | 0.96 |
+| `scale_flat` | `(240)/240` | 197.0/400 (49.25%, 77/240/83) | −5.2 | 30.96% | 0.95 |
+
+**Round B — `800g` `1+0.01` Replications (vs `base_tm`):**
+- **`rep_nodedrop`** (drops score-drop clamp only): **+18.26 ± 13.60** (`180/482/138`, **LOS 99.58%**, PairsRatio `1.44`; pooled 1,200g **+19.1**, LOS `>99.9%`).
+- `rep_stack` (`steep + inc8 + noextra`): `+12.17 ± 15.35` (`169/490/141`, LOS `94.01%`, PairsRatio `1.20`).
+- `rep_noextra` (also drops `stable_moves`): `+4.78 ± 13.86` (`156/499/145`, LOS `75.05%`, PairsRatio `0.97`) → **keep `stable_moves`**.
+- `rep_inc8_nd` (`u/31 + o*4/5` + nodedrop): `+4.34 ± 13.41` (`145/520/135`, LOS `73.74%`, PairsRatio `1.11`) → keep `o*3/5` at `u/31`.
+- `rep_steep` (`115+5*pc`): `+0.87 ± 14.85` (`148/506/146`, LOS `54.57%`) → **keep `145+4*pc`**.
+- `rep_xsteep` (`80+6*pc`): `−9.56 ± 13.87` (`132/514/154`, LOS `8.82%`) → **keep `145+4*pc`**.
+
+**Round C — `TIME_SOFT` Sweep on `nodedrop` (`600g` `1+0.01`, disjoint openings):**
+- vs `rep_nodedrop` (`u/31+0.6·o`): `nd_u46` (302g) **`−20.73 ± 22.42`** (LOS `3.44%`), `nd_u38` **`−7.53 ± 16.01`** (LOS `17.80%`), **`nd_u24` `+17.39 ± 15.23`** (LOS `98.75%`, PairsRatio `1.45`).
+- vs `nd_u24` (`u/24+0.6·o`): `u19_o6` `+6.95 ± 16.05` (LOS `80.22%`), `u15_o6` `+5.21 ± 15.52` (LOS `74.49%`), `u12_o6` `+6.95 ± 16.13` (LOS `80.10%`), `u24_o8` `+8.11 ± 16.28` (LOS `83.57%`), **`u16_o9` (`u/16+0.9·o`) `+10.43 ± 16.90`** (LOS `88.71%`, PairsRatio `1.26`), `u24_h3` (`hard = 3·Y`) `−9.27 ± 17.13` (LOS `14.42%` → **keep `hard = 9/2·Y`**).
+
+**Round D — Direct Un-chained Proofs & Tie-breakers (0 timeouts across all runs):**
+- **`u16_o9` vs orig `fin_avonly` (`base_tm`)**:
   - `0.5+0.005` (`600g`): **+9.27 ± 19.53** (`145/326/129`, LOS `82.42%`, PairsRatio `1.25`)
   - **`1+0.01` (`1,000g`)**: **+13.90 ± 12.49** (`217/606/177`, **LOS `98.56%`**, PairsRatio `1.33`)
   - **`2+0.02` (`600g`)**: **+13.90 ± 15.52** (`110/404/86`, **LOS `96.07%`**, PairsRatio `1.30`)
   - **Pooled (`2,200g`)**: **+12.64 ± 8.8** (**LOS `99.74%`**)
-  - Direct tie-breakers (`800g` `1+0.01`): `u16_o9` beat `rep_nodedrop` (`u/31+0.6·o`) by **+7.38 ± 15.39** (LOS `82.67%`), `u16_o9` beat `nd_u24` (`u/24+0.6·o`) by **+10.43 ± 16.90** (600g, LOS `88.71%`), and `nd_u24` beat `base_tm` by **+6.95 ± 13.51** (LOS `84.36%`).
-- **Final packed launchers**:
-  - `nnue/build/quark-mini-final-tm`: **`31,950 B`** (**818 B free**, −222 B vs `fin_avonly` `32,172 B`)
-  - `nnue/build/quark-mini-final-tm-portable`: **`31,876 B`** (**892 B free**)
+- Tie-breakers (`800g` `1+0.01`): `u16_o9` vs `rep_nodedrop` **+7.38 ± 15.39** (`168/481/151`, LOS `82.67%`); `nd_u24` vs `base_tm` **+6.95 ± 13.51** (`152/512/136`, LOS `84.36%`).
+
+### 7.6 Committed Result & Best Packed Launchers (`93b2d2e`)
+- Applied `TIME_SOFT = remaining / 16 + increment * 9 / 10` (`src/main.cpp:395`) and removed the score-drop clamp + dead `previous_score` (`src/search.cpp:1041-1045`) under `#ifdef QUARK_NNUE`.
+- **`nnue/build/quark-mini-final-tm`**: **`31,950 B`** (**818 B free**, −222 B vs `fin_avonly` `32,172 B`), `launcher=232 B + src_xz=6,802 B + net_xz=24,916 B`, smoke check passed (`uciok readyok bestmove d2d4`).
+- **`nnue/build/quark-mini-final-tm-portable`**: **`31,876 B`** (**892 B free**), smoke check passed.
+- Nano check: `./mini native` + `g++ -O2 -std=c++23 -mbmi2 -fsyntax-only` passed (`-mbmi2` required for `__builtin_ia32_pext_di`).
+- Note: `nnue/build/cur_match/` and scratch data scripts live under gitignored `nnue/build/`.
+
+### 7.7 Highest-ROI Next Steps (Toward `+320–340 Elo`)
+1. **Self-play / DAgger + WDL blending:** Generate Quark Mini games, collect the quiet/swing positions where it actually blunders, blend real game outcomes (`WDL`) with deep Stockfish / `teacher_curated` evals, and fine-tune (don't spend more GPU time chasing static `AV`/`LTB` MSE).
+2. **Replace the 4 nearly-dead `ext2` threat rows (`19/27`, `20/28`, `21/29`, mean `|w|` `0.35–0.50`):** Swap in high-signal, zero-extra-PEXT features (e.g., king pawn shield, rook open/semi-open file, bishop/knight outposts, or finer passed-pawn rank buckets).
+3. **Test `unfrozen s_q` (`log_ds_ft`/`log_ds_l1`) + `b16` directly on self-play/DAgger data** (`7.34%` `ft` weights currently hit `±7`), keeping `net_xz <= 25,700 B`.
+4. **Verify `u16_o9` on non-increment TCs** if ever tested under sudden-death (`inc = 0`).
+5. **Re-check `curA`/`curD` or `ltb20_ep0` directly against `fin_tm`** only if combining with new features/data.
