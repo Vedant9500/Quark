@@ -343,3 +343,25 @@ Most custom reductions were *not* hurting strength:
 - **`H=160`**: At 25.5 KB, LZMA + TV/L1 clamped `30–34 / 160` neurons to zero; `H=128` (`~126` active) is the effective knee.
 - **`ext_div=1`**: Shrunk `T=48` to `23,993 B` (`ext_z=0.72`, AV MAE `67.92 cp`) but hurt overall HF/AV balance.
 - **Alternative entropy coding / predictor**: LZMA (`lc=2, lp=0, pb=0`) already compresses `ft_w` **1,023 B below** 0th-order nibble entropy (`20,861 B` vs `21,884.5 B`); existing `>> 1` predictor beats `(u+l+1) >> 1`.
+
+### Round 9 & 9b Move Ordering / Standard Search Features (on `fin_avonly`)
+None of the 12 classic additions beat `ae5f8e8` after 800-game replication (`0.5+0.005`, `8moves_v3.pgn`, disjoint openings):
+
+| Feature | Round 9 (500g) | Round 9b Rep (800g) | Pooled / Verdict |
+| --- | ---: | ---: | --- |
+| `conthist_boost` (`14,10,17,26 → 10,12,20,30`) | +7.6 (108/295/97) | −10.4 (161/454/185) | −3.5 (1,300g) — drop |
+| `lmr_clean_qhist` (`qhist / 10240`, no `+4800`) | +6.3 (111/287/102) | −12.6 (149/473/178) | −5.3 (1,300g) — drop |
+| `countermove` (`CM[12*64], +4500`) | +4.2 (112/282/106) | — | drop (stack −1.7) |
+| `ch_qhlmr` stack | — | +3.0 (180/447/173) | flat — drop |
+| `ch_qhlmr_cm` stack | — | −1.7 (174/448/178) | flat — drop |
+| `killer_2slot` (`+6000 / +4500`) | +1.4 (115/272/113) | — | drop |
+| `lmr_uncond_imp` | −5.6 (102/288/110) | — | drop |
+| `mvv_lva` | −6.3 (102/287/111) | — | drop |
+| `check_ext` (`depth < 24`) | −6.3 (97/297/106) | — | drop |
+| `qs_delta` (`+150`) | −7.6 (98/293/109) | — | drop |
+| `sep_corr` (`3×65536`) | −9.0 (100/287/113) | — | drop (cache cost) |
+| `asp_12` (`19 → 12`) | −9.0 (86/315/99) | — | drop |
+| `probcut_d4_150` | −9.0 (85/317/98) | — | drop |
+| `malus_half` (`-bonus / 2`) | −25.8 (97/269/134) | — | drop (symmetric critical) |
+
+Quark Mini's existing ordering/search stack (`qhist[2][2][2][4096]` + 1/2/4-ply `conthist` + MVV + `nhist` + SEE + direct-check bonus + `0` quiet LMR history + symmetric malus + `CORRHIST_SIZE=65536` + `EvalCache=512k` + `SEE_MARGIN=125`) is already at a sharp local optimum; future gains should target fresh clean `AV`-like training data or an AV-weighted distillation teacher rather than more classic search tweaks.
