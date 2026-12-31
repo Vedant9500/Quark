@@ -150,7 +150,11 @@ using HTable = i16[12][64];
 #ifdef QUARK_NNUE
 #define CORRHIST_SIZE 65536
 #else
+#ifdef OB_FULL_NNUE
+#define CORRHIST_SIZE 65536
+#else
 #define CORRHIST_SIZE 16384
+#endif
 #endif
 
 #define STACK_SIZE 264
@@ -190,11 +194,19 @@ using HTable = i16[12][64];
 #define QUIET_BASE 3
 #define ASPIRATION 19
 #else
+#ifdef OB_FULL_NNUE
+#define LMR_FACTOR .51
+#define LMR_BASE .72
+#define LMR_MIN_DEPTH 1
+#define QUIET_BASE 3
+#define ASPIRATION 19
+#else
 #define LMR_FACTOR .43
 #define LMR_BASE .83
 #define LMR_MIN_DEPTH 2
 #define QUIET_BASE 1
 #define ASPIRATION 9
+#endif
 #endif
 #endif
 

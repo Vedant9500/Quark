@@ -1,7 +1,12 @@
 #include "board.cpp"
 
+#ifdef OB_FULL_NNUE
+#include "../nnue/full_rt.h"
+#endif
 #ifdef OB_NNUE
+#ifndef OB_FULL_NNUE
 #include "../nnue/full_eval.h"
+#endif
 #endif
 
 // Mini's NNUE scores and history tables use separately tuned margins.
@@ -17,6 +22,27 @@
 #define RFP_MARGIN 82
 #define RFP_IMPROVING 43
 #endif
+#define NMP_MARGIN 40
+#define FUTILITY_MARGIN 45
+#define FUTILITY_HISTORY_DIV 24
+#define FUTILITY_BASE 64
+#define SEE_MARGIN 125
+#define DOUBLE_MARGIN 16
+#define TRIPLE_MARGIN 49
+#define QUIET_LMR_DIV 10240
+#define CAPTURE_LMR_DIV 2800
+#define DEEPER_MARGIN 74
+#define SHALLOWER_MARGIN 3
+#define HISTORY_BONUS 235
+#define HISTORY_CAP 1550
+#define CORR_LIMIT 430
+#define CORR_SCALE 3
+#else
+#ifdef OB_FULL_NNUE
+#define PAWN_CORR_DIV 139
+#define CONT_CORR_DIV 162
+#define RFP_MARGIN 82
+#define RFP_IMPROVING 43
 #define NMP_MARGIN 40
 #define FUTILITY_MARGIN 45
 #define FUTILITY_HISTORY_DIV 24
@@ -52,6 +78,7 @@
 #define HISTORY_CAP 1715
 #define CORR_LIMIT 596
 #define CORR_SCALE 7
+#endif
 #endif
 
 // History
@@ -117,14 +144,26 @@ struct Thread {
     i32 root_move;
     SearchResult completed;
 #endif
+#ifdef OB_FULL_NNUE
+    u64 cur_danger = 0;
+    i32 cur_tactical = TRUE, cur_depth = 0;
+    i16 qhist[2][2][2][4096],
+#else
 #ifdef QUARK_NNUE
     i16 qhist[2][2][2][4096],
 #else
     i16 qhist[2][4096],
 #endif
+#endif
         corrhist[2][CORRHIST_SIZE],
         stack_eval[STACK_SIZE],
         cutoff_count[STACK_SIZE];
+
+#ifdef OB_FULL_NNUE
+    i16& history_full(const Board& b, i32 move, u64 dng) {
+        return qhist[!!(dng >> move_from(move) & 1)][!!(dng >> move_to(move) & 1)][b.stm][move & 4095];
+    }
+#endif
 
     i32 search(Board& board, i32 alpha, i32 beta, i32 ply, i32 depth, i32 is_pv = FALSE, i32 excluded = MOVE_NONE) {
         // All search variables
@@ -242,11 +281,21 @@ struct Thread {
         i32 pvnode = is_pv || (tt.bound & 4);
         tt.bound &= 3;
 #endif
+#ifdef OB_FULL_NNUE
+        i32 pvnode = is_pv;
+#endif
         // Convert mate distances from node-relative to root-relative.
         tt.score += abs(tt.score) >= WIN ? (tt.score > 0 ? -ply : ply) : 0;
 
         // Cutoff
         if (tt.key && !is_pv && !excluded && depth <= tt.depth && tt.bound != tt.score < beta)
+#ifdef OB_FULL_NNUE
+        {
+            if (depth && tt.move && tt.score >= beta && board.quiet(tt.move) && board.board[move_from(tt.move)] < PIECE_NONE)
+                update_history(stack_conthist[ply + 3][0][board.board[move_from(tt.move)]][move_to(tt.move)], 120 * min(depth, 8));
+            return tt.score;
+        }
+#else
 #ifdef QUARK_NNUE
         {
             // A hash hit might be a partial-key collision. Check the source
@@ -256,6 +305,18 @@ struct Thread {
 #endif
             return tt.score;
 #ifdef QUARK_NNUE
+        }
+#endif
+#endif
+
+#ifdef OB_FULL_NNUE
+        // Internal iterative reduction when the TT offers no move to try first.
+        if (depth >= 4 + pvnode && !tt.move && !excluded) depth--;
+        // Mate-distance pruning.
+        if (ply) {
+            alpha = max(alpha, ply - INF);
+            beta = min(beta, INF - ply - 1);
+            if (alpha >= beta) return alpha;
         }
 #endif
 
@@ -282,10 +343,19 @@ struct Thread {
         i32 tactical = TRUE;
 #endif
 #endif
+#ifdef OB_FULL_NNUE
+        u64 danger = 0;
+        i32 tactical = TRUE;
+#endif
         // Check guard
         if (!board.checkers) {
+#ifdef OB_FULL_NNUE
+            const i32 static_eval = net.search_eval_ex(ply, board, danger, tactical);
+#endif
 #ifdef OB_NNUE
+#ifndef OB_FULL_NNUE
             const i32 static_eval = net.search_eval(ply, board, alpha, beta, depth);
+#endif
 #endif
 #ifdef OB
             eval = stack_eval[ply] = static_eval +
@@ -327,10 +397,14 @@ struct Thread {
 
             // Reverse futility pruning
             if (!is_pv && !excluded && depth && depth < 9 && eval < WIN && eval > beta +
+#ifdef OB_FULL_NNUE
+                (tactical ? RFP_MARGIN : 66) * depth - RFP_IMPROVING * is_improving)
+#else
 #ifdef QUARK_ADAPTIVE
                 (tactical ? RFP_MARGIN : 66) * depth - RFP_IMPROVING * is_improving)
 #else
                 RFP_MARGIN * depth - RFP_IMPROVING * is_improving)
+#endif
 #endif
                 return (eval + beta) / 2;
 
@@ -357,6 +431,9 @@ struct Thread {
 
                 if (score >= beta)
                     return score < WIN ? score : beta;
+#ifdef OB_FULL_NNUE
+                if (!tactical && score > beta - 57) depth--;
+#endif
 #ifdef QUARK_ADAPTIVE
                 // A null move nearly sufficed. Still search a real reply.
                 if (!tactical && score > beta - 57) depth--;
@@ -365,8 +442,23 @@ struct Thread {
         }
 
 #ifdef OB_FULL
+#ifdef OB_FULL_NNUE
+        if (depth && board.checkers) {
+            u64 enemy = board.colors[!board.stm], pawns = enemy & board.pieces[PAWN];
+            danger = (board.stm ? sw(pawns) | se(pawns) : nw(pawns) | ne(pawns))
+                   | attack(enemy & board.pieces[KING], 0, KING);
+            for (u64 men = enemy & ~pawns & ~board.pieces[KING]; men; men &= men - 1) {
+                i32 sq = LSB(men);
+                danger |= attack(1ull << sq, enemy | board.colors[board.stm], board.board[sq] / 2);
+            }
+        }
+#endif
         MovePicker picker(tt.move, depth || board.checkers, move_list, move_scores);
-        for (i32 i = 0; i < MAX_MOVE && picker.next(board, *this, ply, i); ++i) {
+        for (i32 i = 0; i < MAX_MOVE &&
+#ifdef OB_FULL_NNUE
+             ((cur_danger = danger, cur_tactical = tactical, cur_depth = depth), true) &&
+#endif
+             picker.next(board, *this, ply, i); ++i) {
 #else
         i32 move_count = board.movegen(move_list, depth || board.checkers);
 #ifdef QUARK_NNUE
@@ -510,11 +602,15 @@ struct Thread {
             u64 nodes_start = nodes;
 
             // Quiet pruning and SEE pruning in qsearch
+#ifdef OB_FULL_NNUE
+            if (!depth && !board.checkers &&
+#else
 #ifdef QUARK_NNUE
             // In check, a quiet escape can beat the first legal reply.
             if (!depth && !board.checkers &&
 #else
             if (!depth && best > -WIN &&
+#endif
 #endif
                 move_scores[i] < GOOD_CAPTURE)
                 break;
@@ -577,6 +673,19 @@ struct Thread {
             if (child.make(move))
                 continue;
 
+#ifdef OB_FULL_NNUE
+            // ProbCut: confirm a strong capture with a reduced search before full depth.
+            if (!is_pv && depth >= 5 && !excluded && !board.checkers && !is_quiet &&
+                abs(beta) < WIN && (!tt.key || tt.depth < depth - 3 || tt.score >= beta + 170) &&
+                board.see(move, beta + 170 - stack_eval[ply])) {
+                stack_conthist[ply + 4] = &conthist[board.board[move_from(move)]][move_to(move)];
+                net.push(ply + 1, board, move);
+                i32 threshold = beta + 170;
+                if (-search(child, -threshold, 1 - threshold, ply + 1, 0) >= threshold &&
+                    -search(child, -threshold, 1 - threshold, ply + 1, depth - 4) >= threshold)
+                    return beta;
+            }
+#endif
 #ifdef QUARK_NNUE
 #ifdef QUARK_PRUNE
             // Use the cost-weighted fit only after checking legality. Check and
@@ -664,17 +773,25 @@ struct Thread {
                     log(depth) * log(legals + 1) * LMR_FACTOR + LMR_BASE -
 #endif
                     // PV
+#ifdef OB_FULL_NNUE
+                    pvnode -
+#else
 #ifdef QUARK_NNUE
                     pvnode -
 #else
                     is_pv -
 #endif
+#endif
                     // History
                     (is_quiet ?
+#ifdef OB_FULL_NNUE
+                     0 :
+#else
 #ifdef QUARK_NNUE
                      0 :
 #else
                      move_scores[i] / QUIET_LMR_DIV :
+#endif
 #endif
                      nhist[board.board[move_to(move)] / 2 % TYPE_NONE][board.board[move_from(move)]][move_to(move)] / CAPTURE_LMR_DIV) -
                     // Give check
@@ -683,6 +800,9 @@ struct Thread {
                     (tt.move && !board.quiet(tt.move)) +
                     // Cutoff count
                     (cutoff_count[ply + 1] > 3)
+#ifdef OB_FULL_NNUE
+                    + (!tactical && !pvnode && is_quiet && !child.checkers && !is_improving && move_scores[i] < 0)
+#endif
 #ifdef QUARK_ADAPTIVE
                     + (!tactical && !pvnode && is_quiet && !child.checkers && !is_improving && move_scores[i] < 0)
 #endif
@@ -738,6 +858,13 @@ struct Thread {
 
             // Zero window search (don't do it for qsearch)
             if (score > alpha && depth && legals)
+#ifdef OB_FULL_NNUE
+            {
+                score = -search(child, -alpha - 1, -alpha, ply + 1, depth_next);
+                if (is_quiet && depth_next >= 2 && score > alpha)
+                    update_history(stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)], 135 * min(depth_next, 8));
+            }
+#else
 #ifdef QUARK_NNUE
             {
 #endif
@@ -746,6 +873,7 @@ struct Thread {
                 if (is_quiet && depth_next >= 2 && score > alpha)
                     update_history(stack_conthist[ply + 3][0][board.board[move_from(move)]][move_to(move)], 135 * min(depth_next, 8));
             }
+#endif
 #endif
 
             // Principal variation search and qsearch
@@ -790,6 +918,10 @@ struct Thread {
                 // Update pv
 #ifdef OB
                 if (!ply) root_move = move;
+#ifdef OB_FULL_NNUE
+                else if (depth >= 3 && depth <= 10 && score < beta && abs(score) < WIN)
+                    depth--;
+#endif
 #else
                 if (!ply)
                     BEST_MOVE = move;
@@ -825,10 +957,14 @@ struct Thread {
                         if (!board.quiet(m))
                             update_history(nhist[board.board[to] / 2 % TYPE_NONE][piece][to], delta);
                         else if (is_quiet) {
+#ifdef OB_FULL_NNUE
+                            update_history(history_full(board, m, danger), delta);
+#else
 #ifdef QUARK_NNUE
                             update_history(history(m), delta);
 #else
                             update_history(qhist[board.stm][m & 4095], delta);
+#endif
 #endif
                             update_history(stack_conthist[ply][0][piece][to], delta);
                             update_history(stack_conthist[ply + 2][0][piece][to], delta);
@@ -848,6 +984,10 @@ struct Thread {
             }
         }
 
+#ifdef OB_FULL_NNUE
+        // Excluding the only legal move proves singularity, not stalemate.
+        if (!legals && excluded) return alpha;
+#endif
 #ifdef QUARK_NNUE
         // Excluding the only legal move proves singularity, not stalemate.
         if (!legals && excluded) return alpha;
@@ -1015,11 +1155,16 @@ struct Thread {
             if (!id && !BENCH) {
                 completed.report(nodes + HELPER_NODES.load(memory_order_relaxed));
 
-                // Extend after a score loss, spend less on a stable move.
+                // Spend less on a stable move; node-effort fraction handles tension without noisy score-drop spikes.
                 stable = root_move == previous_move ? stable + 1 : 0;
+#ifdef OB_FULL_NNUE
+                double scale = (2.1 - 1.4 * nodes_table[root_move & 4095] / nodes)
+                             * (1.18 - 0.105 * min(stable, 5));
+#else
                 double scale = 2 - 1.5 * nodes_table[root_move & 4095] / nodes;
                 if (stable >= 3) scale *= 0.8;
                 if (depth > 1 && score < previous_score - 30) scale *= 1.5;
+#endif
                 previous_score = score;
                 previous_move = root_move;
                 // Mate proven well within the horizon: play it now instead of

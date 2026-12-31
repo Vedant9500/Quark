@@ -110,11 +110,19 @@ i32 main() {
 #ifdef QUARK_NNUE
     if (!nnue::load_file(getenv("QUARK_NET"))) return 1;
 #endif
+#ifdef OB_FULL_NNUE
+    if (!nnue::load_file(getenv("QUARK_NET"))) {
+        cerr << "Missing or invalid QUARK_NET network\n";
+        return 1;
+    }
+#endif
 #ifdef OB_NNUE
+#ifndef OB_FULL_NNUE
     if (!nnue::load_bytes(NETWORK, sizeof(NETWORK))) {
         cerr << "Invalid embedded network\n";
         return 1;
     }
+#endif
 #endif
     // Tables init
     mt19937_64 rng;

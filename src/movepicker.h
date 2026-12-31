@@ -50,12 +50,32 @@ struct MovePicker {
 
             stage = Quiets;
             end = i + board.movegen(moves + i, Board::QUIETS);
+#ifdef OB_FULL_NNUE
+            u64 checks[6]{};
+            if (worker.cur_tactical && (worker.cur_depth || board.checkers)) {
+                u64 king = board.colors[!board.stm] & board.pieces[KING], occ = board.colors[0] | board.colors[1];
+                checks[KNIGHT] = attack(king, occ, KNIGHT);
+                checks[BISHOP] = attack(king, occ, BISHOP);
+                checks[ROOK] = attack(king, occ, ROOK);
+                checks[QUEEN] = checks[BISHOP] | checks[ROOK];
+            }
+#endif
             for (int k = i; k < end; ++k) {
                 int move = moves[k], to = move_to(move), piece = board.board[move_from(move)];
+#ifdef OB_FULL_NNUE
+                scores[k] = (14 * worker.history_full(board, move, worker.cur_danger)
+                          + 10 * worker.stack_conthist[ply][0][piece][to]
+                          + 17 * worker.stack_conthist[ply + 2][0][piece][to]
+                          + 26 * worker.stack_conthist[ply + 3][0][piece][to]) / 10
+                          + 4800 * (worker.cur_tactical && (worker.cur_depth || board.checkers) &&
+                              (checks[piece / 2] >> to & 1) &&
+                              (!(worker.cur_danger >> to & 1) || board.see(move, 0)));
+#else
                 scores[k] = worker.qhist[board.stm][move & 4095]
                           + worker.stack_conthist[ply][0][piece][to]
                           + 2.1 * worker.stack_conthist[ply + 2][0][piece][to]
                           + 2.2 * worker.stack_conthist[ply + 3][0][piece][to];
+#endif
             }
         }
         if (stage == Quiets) {
