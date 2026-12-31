@@ -42,10 +42,16 @@ def search(executable, tmp, *, reset=False):
 def check_mini(work, variant=None):
     # Compile the bench variant directly so perft and fixed-depth search use
     # the same move generator, history and network as the launcher.
+    folder = Path("nnue/mini")
+    tuned = variant == "tuned"
+    if tuned:
+        folder /= "avonly"
+        variant = "adaptive"
+    meta = folder / "mini_meta.h"
     net = work / "weights"
-    net.write_bytes(lzma.decompress(Path("nnue/mini/mini_net.bin").read_bytes()))
+    net.write_bytes(lzma.decompress((folder / "mini_net.bin").read_bytes()))
     evaluator = work / "mini-eval"
-    subprocess.run(["g++", "-O3", "-std=c++23", "-march=native", "tests/mini_eval.cpp",
+    subprocess.run(["g++", "-O3", "-std=c++23", "-march=native", "-include", meta, "tests/mini_eval.cpp",
                     "-o", evaluator], check=True)
     subprocess.run([evaluator, net], check=True)
     nodes = []
@@ -60,7 +66,7 @@ def check_mini(work, variant=None):
             args.append(variant)
         source = subprocess.check_output(args)
         subprocess.run(["g++", "-O3", "-std=c++23", *flags,
-                        "-include", "nnue/mini/mini_meta.h", "-include", "nnue/mini_eval.h",
+                        "-include", meta, "-include", "nnue/mini_eval.h",
                         "-xc++", "-o", exe, "-"], input=source, check=True)
 
         def count(*args):
@@ -91,6 +97,10 @@ def check_mini(work, variant=None):
         # Repeat the first position to catch history or hash leaking across FENs.
         opening = Path("tests/openings.fen").read_text().splitlines()[0]
         promotion = "7k/P7/8/8/8/8/1K6/8 w - - 0 1"
+        if tuned:
+            # With a bare enemy king, the tuned net also likes winning
+            # king moves. Give Black a promotion threat to force a check.
+            promotion = "7k/P7/8/8/8/8/1K5p/8 w - - 0 1"
         rows = subprocess.check_output(
             [exe, "profile", "5000"], input=f"{opening}\n{promotion}\n{opening}\n",
             env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
@@ -104,6 +114,17 @@ def check_mini(work, variant=None):
             line.append((int(total), int(score), move))
         assert lines[0] and lines[0] == lines[2] and lines[1][0][2] == "a7a8q", lines
         profiles.append(lines)
+        if tuned:
+            # The packed launcher uses the compact runtime. Check it against
+            # the benchmark evaluator on both the SIMD and scalar paths.
+            compact = work / ("compact-" + mode)
+            subprocess.run(["g++", "-O3", "-std=c++23", *flags, "-include", "bits/stdc++.h",
+                            "-include", meta, "-include", "nnue/mini_rt.h",
+                            "-xc++", "-o", compact, "-"], input=source, check=True)
+            compact_nodes = subprocess.check_output(
+                [compact, "bench"], env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=90,
+            )
+            assert int(compact_nodes.split()[0]) == nodes[-1]
         reductions = subprocess.check_output(
             [exe, "profile", "5000", "reductions"], input=f"{opening}\n{promotion}\n{opening}\n",
             env=dict(os.environ, QUARK_NET=str(net)), text=True, timeout=10,
@@ -132,10 +153,7 @@ def check_mini(work, variant=None):
     print(f"Native and portable Mini passed perft and both searched {nodes[0]} nodes")
 
 
-with tempfile.TemporaryDirectory() as directory:
-    work = Path(directory)
-    tmp = work / "temp files"
-    tmp.mkdir()
+def check_nano(work, tmp):
     search("./quark-nano", tmp, reset=True)
     for name, args in [("portable", ["portable"]), ("tcec", ["tcec", "small"])]:
         source = subprocess.check_output(["./mini", *args])
@@ -143,10 +161,19 @@ with tempfile.TemporaryDirectory() as directory:
         subprocess.run(["g++", "-O2", "-std=c++23", *flags, "-xc++", "-o", work / name, "-"],
                        input=source, check=True)
         search(work / name, tmp, reset=name == "portable")
+
+
+with tempfile.TemporaryDirectory() as directory:
+    work = Path(directory)
+    tmp = work / "temp files"
+    tmp.mkdir()
+    # The tuned target builds independently of the Nano launcher.
+    if sys.argv[1:] != ["--tuned"]:
+        check_nano(work, tmp)
     if "--mini" in sys.argv:
         search("./quark-mini", tmp, reset=True)
         check_mini(work)
-    for variant in ("teacher", "effort", "lmr", "checks", "prune", "reduced", "adaptive"):
+    for variant in ("teacher", "effort", "lmr", "checks", "prune", "reduced", "adaptive", "tuned"):
         if "--" + variant in sys.argv:
             search("nnue/build/quark-mini-" + variant, tmp, reset=True)
             check_mini(work, variant)

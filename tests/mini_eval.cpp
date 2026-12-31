@@ -1,5 +1,7 @@
 // Regression checks for Mini's king-relative, threat-aware network.
+#ifndef NNUE_HIDDEN
 #include "../nnue/mini/mini_meta.h"
+#endif
 #include "../nnue/mini_eval.h"
 #include <cassert>
 #include <fstream>
@@ -13,13 +15,13 @@ static int reference(const nnue::Acc& acc, int stm, unsigned flags, const uint8_
     for (int p = 0; p < 2; ++p) {
         int c = stm ^ p;
         for (int j = 0; j < NNUE_HIDDEN; ++j) {
-            int value = 4 * acc.v[c][j];
+            int value = NNUE_EXT_DIV * acc.v[c][j];
             for (unsigned mask = flags; mask; mask &= mask - 1) {
                 int row = __builtin_ctz(mask) ^ (8 * c);
                 int i = row * NNUE_HIDDEN + j;
                 value += ((rows[i / 2] >> (4 * (i & 1))) & 15) - 8;
             }
-            constexpr int shift = NNUE_S_SHIFT + 2;
+            constexpr int shift = NNUE_S_SHIFT + (NNUE_EXT_DIV == 4 ? 2 : NNUE_EXT_DIV == 2 ? 1 : 0);
             int x = std::clamp(net.b_ft_q[j] + ((value * net.s_q[j] + (1 << (shift - 1))) >> shift), 0, 256);
             for (int k = 0; k < NNUE_L1; ++k)
                 dots[k] += std::min(255, x * x >> 8) * net.l1_w_q[(p * NNUE_HIDDEN + j) * NNUE_L1 + k];
@@ -41,6 +43,9 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> data(std::istreambuf_iterator<char>(input), {});
     assert(data.size() == NNUE_NET_RAW_BYTES);
     assert(!nnue::load_bytes(data.data(), data.size() - 1));
+    data[5] ^= 32;
+    assert(!nnue::load_bytes(data.data(), data.size()));
+    data[5] ^= 32;
     assert(nnue::load_bytes(data.data(), data.size()));
 
     // Check the four lookup tables against direct sums of the final 32 rows.

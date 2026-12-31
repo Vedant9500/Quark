@@ -206,6 +206,23 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "payload size"):
             check_meta(xz_compress(lzma.decompress(net)[:-1]), meta)
 
+    def test_tuned_mini_metadata(self):
+        folder = ROOT / "nnue/mini/avonly"
+        net = (folder / "mini_net.bin").read_bytes()
+        meta = (folder / "mini_meta.h").read_text()
+        self.assertEqual(check_meta(net, meta), (128, 10, 8, 16, 8))
+        for mismatch in (meta.replace("#define NNUE_EXT_DIV 2", ""),
+                         meta.replace("NNUE_EXT_DIV 2", "NNUE_EXT_DIV 1"),
+                         meta + "\n#define NNUE_THREAT_ROWS 48\n"):
+            with self.assertRaisesRegex(ValueError, "Threat scale"):
+                check_meta(net, mismatch)
+        with self.assertRaisesRegex(ValueError, "pairwise"):
+            check_meta(net, meta + "\n#define NNUE_PAIRWISE 1\n")
+        raw = bytearray(lzma.decompress(net))
+        raw[5] |= 16  # A network cannot specify both divisor flags.
+        with self.assertRaisesRegex(ValueError, "Threat scale"):
+            check_meta(xz_compress(raw), meta)
+
     def test_native_mini_parity(self):
         # Exercise the fixed-width path with unsigned scales on both sides
         # of 32768 and activations that saturate at either end.

@@ -91,12 +91,9 @@ def export_checkpoint(ckpt_path: Path, out_dir: Path, verify: bool = True) -> di
     assert out_mul < 2**31 and bound * out_mul < 2**63, "output overflow"
 
     # Build header (flags=12 means L1 + king mirror + threats)
-    # Use bit 4 (16) for pairwise, reserved/threats noted in meta
-    flags = 12
-    if pairwise:
-        flags |= 16
-    if ext_div == 2:
-        flags |= 32
+    # Match train_warm.py. The experimental pairwise layout uses a
+    # shorter L1 payload and is identified separately in the metadata.
+    flags = 12 | {1: 16, 2: 32, 4: 0}[ext_div] | (64 if threats == 48 else 0)
     hdr = struct.pack("<HHBBHBBHiq", h, 768, 8, flags, QA, s_shift, OUT_SHIFT, l1 | (bkts << 8), out_mul, 0)
     raw = bytearray(hdr)
     raw += s_q.astype("<u2").tobytes()

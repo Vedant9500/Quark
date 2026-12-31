@@ -902,3 +902,221 @@ reproduce its saved profile. The cutoff build took longer in all six
 pairs. Median elapsed time rose from 1.512 to 1.563 seconds (+3.4%).
 I kept Adaptive unchanged. A smaller share of visits in the targeted
 branches did not yield a cheaper search overall on this machine.
+
+## December 31 tuned Mini
+
+The time-control experiments on December 30 used a different search from
+the saved `quark-mini-final-tm` launcher. At `fcd8ef2` I reproduced that
+launcher byte for byte with the default search. Adding `--search adaptive`
+reproduced the executable code section of the `u16_o9` match binary.
+Both used identical weights from the first epoch of `warm_h128_avonly`.
+Adding Elo estimates from earlier tests does not establish a direct score.
+
+`make mini-tuned` now builds the 128-unit network with Adaptive and
+the tuned clock. The launcher and profiling commands are in the
+[build instructions](README.md#building-the-engines). The weights
+are in `nnue/mini/avonly/`. The network header specifies a divisor
+of two for threat weights. The old benchmark loader accepted only four.
+The loader, scalar evaluation and SIMD evaluation now agree with the
+packed runtime. The packer rejects a mismatched divisor or row count.
+
+### Where search time went
+
+I screened 15 changes to late quiet probes outside the principal
+variation. The earlier observation that many negative-history moves
+failed low held some promise. Reducing these moves one ply more at
+predicted non-cut nodes raised mean depth on 128 openings from 14.42
+to 14.56 at 130k nodes. On the larger puzzle set the same rule lost
+eight correct first moves. A broader variant reduced moves with scores
+below 3,000. It cost five correct puzzle starts and 23 teacher matches.
+
+| Rule | Median nodes to depth 12 | Starts at 30k out of 1,000 | Teacher matches out of 4,200 | Teacher below 1% |
+| --- | ---: | ---: | ---: | ---: |
+| Tuned Adaptive | 38,933 | 925 | 2,129 | 663 |
+| Negative score | 38,237 | 917 | 2,140 | 674 |
+| Score below 3,000 | 35,946 | 920 | 2,106 | 675 |
+| Negative score with noisy hash move | 38,933 | 923 | 2,127 | 662 |
+| Exchange test using reduced depth | 39,180 | 927 | 2,121 | 657 |
+
+Mini used 16k nodes against 40k for Stockfish on the validation
+positions. The opening median counts missing depth 12 at 130k. I kept
+the existing pruning rules.
+
+### Evaluation cache
+
+The index selects one of 524,288 slots with the low 19 bits of the
+position hash. The remaining 45 bits fit in one word alongside a
+signed 16-bit score and a tactical flag. The second word holds the
+opposing attack map. This retains all 64 bits of key comparison in an
+8 MiB cache, down from 12 MiB. A zero signature always misses and
+out-of-range scores bypass storage.
+
+Mini starts both table loads as soon as the child hash is ready. It
+then updates the accumulator for the main piece move before any king
+orientation refresh. The attack map, score and tactical flag needed
+by the search stay the same. Across 128 openings, 1,000 puzzles and
+4,200 validation positions, all 59,753 completed iterations matched
+the previous profiles byte for byte, including visits by root move.
+
+After the comparison matches I ran the 24-position benchmark on this
+Ryzen 7 7840HS in randomized order, with one warmup and ten measured
+runs per build. All four builds visited 1,894,039 nodes.
+
+| Adaptive with 128 units | Median million nodes/s | Evaluation cache |
+| --- | ---: | ---: |
+| Before | 3.485 | 12 MiB |
+| Prefetch evaluation | 3.622 | 12 MiB |
+| Also defer the main piece update | 3.692 | 12 MiB |
+| Also compact the cache | 3.671 | 8 MiB |
+
+The last version gives up about 0.6% of the measured peak to save
+4 MiB per process. It ran 5.3% faster than the starting build here.
+The native launcher is 32,197 bytes and the portable launcher is
+32,123 bytes. Both satisfy the 32,768-byte limit.
+
+### Direct matches against December 27
+
+The optimized Mini scored **+296.9 Elo** in 2,000 games against the
+30,514-byte December 27 launcher. The approximate paired 95% interval
+was +281.9 to +312.9. Reaching +340 would require 1,752.5 points under
+these conditions. Mini earned 1,693.5. This measures the current build
+at one time control and leaves the attainable ceiling open.
+
+| Challenger | Opening set | Wins | Draws | Losses | Elo | Paired 95% interval |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Saved final-tm | A | 680 | 247 | 73 | +244.6 | +224 to +267 |
+| Adaptive, same weights and clock | A | 688 | 262 | 50 | +262.2 | +243 to +283 |
+| Optimized Adaptive | A | 731 | 230 | 39 | +295.9 | +275 to +319 |
+| Optimized Adaptive | B | 735 | 225 | 40 | +297.9 | +277 to +321 |
+
+Fastchess ran 12 games at a time, one thread per engine, with one
+second plus 10 ms per move. Each set used 500 different eight-move
+openings with colors reversed. Set A used rounds 2451–2950 of the
+comparison book. Set B came from a separate shuffle of 8moves_v3
+with previously used opening lines filtered out. After an interruption
+in B I kept 340 complete pairs, dropped two single games and replayed
+from pair 341. I checked the opening moves, game lengths, results and
+final positions against the PGNs. There were no time forfeits.
+
+For each opening I averaged the two game scores. I converted the mean
+and the endpoints of its normal interval (±1.96 standard errors) to
+Elo using 400 log10(p / (1 − p)). On set A, optimization improved
+the score by 2.70 ±2.26 percentage points across the same pairs.
+Background load varied between matches, so this comparison cannot
+isolate the Elo value of a 5.3% speed increase.
+
+A second check uses only the fact that pair scores lie in [0, 1].
+Assuming independent opening pairs and a true mean of at least
+q = 0.876229 (+340), the Chernoff bound on a result as low as
+p = 0.84675 is exp(−1000 × D(p ∥ q)) = 0.0233 rounded up. Here
+D(p ∥ q) = p ln(p/q) + (1−p) ln((1−p)/(1−q)). Shared CPU load
+can weaken the independence assumption. This tests a particular
+build and match setup. It cannot rule out a stronger 32 KiB engine.
+
+### What the lost games reveal
+
+I replayed the 50 losses in the Adaptive match before optimization.
+For all 2,821 Mini turns after book through move 70, I ran Stockfish
+dev `feb944e2` twice at 12k nodes, unrestricted and forced to the move
+played. I ranked the score gaps after mapping each score in centipawns
+to 1 / (1 + exp(−cp / 100)). I repeated the top two per game at 160k
+and kept the larger gap. In 27 cases the best move scored at least
+−100 cp, the game move at most −100 cp and the gap at least 100 cp.
+Of those, 23 best moves were quiet. With fresh tables Mini found 8 of
+the 27 at 40k nodes and 18 at 320k. At 640k Stockfish still classified
+25 of the 27 as costly. At 1.28M nodes Mini matched 19 of those 25 and
+chose only one move that Stockfish scored at least 100 cp worse.
+
+In round 278, Mini played 30...b5 after reaching depth 15 in 53 ms.
+
+```text
+1r5r/1p3p1P/3p4/4p1k1/3PPpp1/8/PP3PP1/1K3R1R b - - 0 30
+```
+
+A fresh Mini search preferred 30...Kg6 at depths 15–21 and switched
+to 30...Rbe8 at depth 22, even though Kg6 had received 59.5% of the
+nodes. It returned to Kg6 at depth 24 after 2,392,851 nodes. Forced
+Stockfish searches at four million nodes scored Kg6 at −152, Rbe8 at
+−268 and b5 at −354 cp. Kg6 offered the best defense in this test.
+The scores give no assurance of a draw. Blindly keeping the previous
+iteration's choice would also discard good switches. Among 99 changes
+on 750 probe positions, the last choice matched Stockfish 38 times
+and the prior one 20 times. On 35 switches in 1,000 puzzles those
+counts were 26 and two.
+
+### How much history to keep
+
+To approximate the original game state I searched earlier turns to the
+completed depths in the PGN and retained both tables and histories.
+The replay omits unfinished iterations. It reproduced 17 game moves
+on the 25 costly positions and matched Stockfish on three. Halving
+quiet and continuation history at the critical turn raised the latter
+count to ten but increased total nodes from 1,341,697 to 1,534,937
+(+14.4%). These positions were selected from losses.
+
+I then sampled one turn per game from the first 160 pairs of the
+optimized match on A, choosing the turn by round number regardless
+of result. Mini searched earlier choices at 16k nodes and the sampled
+turn at 40k. Halving history on that turn changed 69 of 320 moves and
+reduced matches with 80k Stockfish from 187 to 182. Scoring both moves
+separately at 80k gave 12 gains and 11 losses of at least 50 cp.
+Clipping each change to ±100 cp gave a mean gain of 0.07 cp.
+
+Applying the same discount on **every** turn produced 151 wins,
+479 draws and 170 losses against the optimized engine on another
+400 opening pairs at 1+0.01. That gives −8.3 Elo with a paired
+95% interval from −22.6 to +6.1. I kept the original histories.
+
+### Draws and repetition
+
+Of the 455 draws in the optimized matches, 363 ended by repetition,
+63 by insufficient material, 25 by the fifty-move rule and four by
+stalemate. One fifty-move draw also qualified as a repetition.
+
+In each of the 364 games with a repeated final position I went back
+to the first of its three occurrences and examined Mini's next turn.
+Fourteen moves were forced. I supplied the entire move history to
+Stockfish and let it search all alternatives to the played move at
+120k nodes. In 216 of 350 positions the best alternative scored
+at least zero, but only four reached +50 cp. Another move could
+still lead to a repetition. Declining the draw would often mean
+playing on in an equal position or accepting a worse one.
+
+I tried a 36 cp repetition penalty from the root player's perspective
+when at least eight pieces remained. On set A this scored 755 wins,
+196 draws and 49 losses against December 27, **+305.5 Elo** with a
+paired interval from +284.1 to +328.8. Repetition draws fell from 187
+to 129. The change added 24 wins and ten losses, worth seven points
+in 1,000 games. The paired score difference of +0.70 ±2.35 percentage
+points is inconclusive. I left this rule out of `mini-tuned`.
+
+### Earlier chances in drawn games
+
+For each draw I selected the first post-book turn with Mini's highest
+reported score among turns with more than one legal move. Stockfish
+at 160k nodes gave Mini at least +100 cp in 64 of 455 games. Starting
+there, I checked up to 12 Mini choices per game at 40k nodes, then
+rechecked the largest change in the transformed score at 320k. I used
+the whole game history for these searches. In 26 cases Stockfish gave
+the best move at least +100 cp, the game move at most +30 cp and the
+gap at least 100 cp. **23 of the 26 preferred moves were quiet.**
+A positive evaluation alone does not prove a forced win.
+
+I collected those 26 positions with the 25 defenses from the losses.
+Here is how often a fresh Mini search matched the deeper Stockfish move
+and how often that move received less than 1% of Mini's nodes.
+
+| Mini budget | Defenses matched | Defenses below 1% | Conversions matched | Conversions below 1% |
+| --- | ---: | ---: | ---: | ---: |
+| 40k | 7 | 5 | 5 | 8 |
+| 80k | 8 | 4 | 6 | 7 |
+| 160k | 15 | 2 | 12 | 3 |
+| 320k | 18 | 2 | 18 | 3 |
+| 640k | 19 | 2 | 18 | 1 |
+
+These positions were selected for mistakes. The replay starts from
+the FEN and omits prior moves. At 40k nodes Mini missed 39 teacher
+moves and spent less than 1% on only 13 of them. That makes the
+evaluation of already explored lines worth investigating alongside
+move ordering. At 640k nodes only three teacher moves still received
+less than 1%. More aggressive pruning could easily hide these moves.

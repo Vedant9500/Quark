@@ -20,6 +20,7 @@ run outside the repository without PyTorch, xz or an external weights file.
 | `make nnue` | `quark-nnue` | Full search with the average of hand and NNUE scores |
 | `make nnue-pure` | `quark-nnue-pure` | Full search with NNUE alone |
 | `make mini` | `quark-mini` | Compact search with bundled NNUE |
+| `make mini-tuned` | `nnue/build/quark-mini-tuned` | Adaptive search with the 128-unit AV network and tuned clock |
 | `make mini-teacher` | `nnue/build/quark-mini-teacher` | Experimental search fitted to Stockfish development branch counts |
 | `make mini-effort` | `nnue/build/quark-mini-effort` | Protect quiet root moves with more than 1% prior search effort |
 | `make mini-lmr` | `nnue/build/quark-mini-lmr` | Apply fitted late move reductions at the root |
@@ -27,6 +28,21 @@ run outside the repository without PyTorch, xz or an external weights file.
 | `make mini-prune` | `nnue/build/quark-mini-prune` | Add a pruning rule fitted to deeper Mini replays |
 | `make mini-reduced` | `nnue/build/quark-mini-reduced` | Estimate reduced depth for quiet futility pruning |
 | `make mini-adaptive` | `nnue/build/quark-mini-adaptive` | Switch pruning and check ordering using king pressure and piece threats |
+
+The tuned target uses the first epoch of `warm_h128_avonly` from
+`nnue/mini/avonly/`. The 24,916-byte network has 32 threat rows at
+half the piece weight scale. Its benchmark uses separate weights so
+it can coexist with the 96-unit default. To profile the tuned build, run
+
+```sh
+make mini-tuned
+python3 tests/packed.py --tuned
+QUARK_NET=nnue/build/mini-tuned.raw nnue/build/quark-mini-tuned-bench bench
+QUARK_NET=nnue/build/mini-tuned.raw nnue/build/quark-mini-tuned-bench profile 120000 branches < tests/openings.fen
+```
+
+See the [direct comparison against the December 27 engine](search.md#december-31-tuned-mini)
+for the distinction between the saved launcher and the Adaptive search used in tuning.
 
 The full builds accept `NET=path` for another compressed network or the raw
 payload from `export.py --full-out`. The default `NNUE_FLAGS=-march=native`
@@ -59,7 +75,7 @@ QUARK_NET=nnue/build/mini-bench.raw ./quark-mini-bench profile 120000 < tests/op
 Use one nonterminal FEN per line. The last command prints the zero-based
 position index, completed depth, cumulative nodes, score and move. Each
 position starts with empty search histories and an empty transposition
-table. The threat network also uses a 384 KiB evaluation cache shared
+table. The threat network also uses an 8 MiB evaluation cache shared
 between positions. It retains static scores and attack information
 before any history adjustments. The script reports
 how many positions reached each depth. It counts unfinished positions

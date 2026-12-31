@@ -57,16 +57,24 @@ mini:
 	python3 nnue/pack_mini.py --net "$(MINI_NET)" --meta "$(MINI_META)" --out quark-mini --mode $(MINI_MODE)
 
 .PHONY: mini-bench mini-teacher mini-effort mini-lmr mini-checks mini-prune mini-reduced mini-adaptive
+MINI_VARIANT_OUT = nnue/build/quark-mini-$*
 mini-teacher mini-effort mini-lmr mini-checks mini-prune mini-reduced mini-adaptive: mini-%:
-	$(MAKE) mini-bench MINI_SEARCH=$* MINI_BENCH_OUT=nnue/build/quark-mini-$*-bench
-	python3 nnue/pack_mini.py --search $* --net "$(MINI_NET)" --meta "$(MINI_META)" --out nnue/build/quark-mini-$* --mode $(MINI_MODE)
+	$(MAKE) mini-bench MINI_SEARCH=$* MINI_BENCH_OUT=$(MINI_VARIANT_OUT)-bench
+	python3 nnue/pack_mini.py --search $* --net "$(MINI_NET)" --meta "$(MINI_META)" --out $(MINI_VARIANT_OUT) --mode $(MINI_MODE)
 
+# Keep the tuned benchmark and weights separate from the 96-unit build.
+.PHONY: mini-tuned
+mini-tuned:
+	$(MAKE) mini-adaptive MINI_NET=nnue/mini/avonly/mini_net.bin MINI_META=nnue/mini/avonly/mini_meta.h \
+	    MINI_VARIANT_OUT=nnue/build/quark-mini-tuned MINI_BENCH_NET=nnue/build/mini-tuned.raw
+
+MINI_BENCH_NET ?= nnue/build/mini-bench.raw
 MINI_BENCH_OUT ?= quark-mini-bench
 mini-bench: minifier
 	mkdir -p nnue/build
 	./mini nnue-bench $(MINI_MODE) $$(grep -q '^#define NNUE_THREATS 1' "$(MINI_META)" && echo threats) $(MINI_SEARCH) | \
 	    g++ -std=c++23 -O3 -march=native $(OSFLAG) -include "$(MINI_META)" -include nnue/mini_eval.h -xc++ - -o $(MINI_BENCH_OUT)$(SUFFIX)
-	xz --format=lzma -dc "$(MINI_NET)" > nnue/build/mini-bench.raw
+	xz --format=lzma -dc "$(MINI_NET)" > "$(MINI_BENCH_NET)"
 
 tcec: minifier
 	./compress.sh quark-tcec tcec
@@ -103,8 +111,8 @@ clean:
 	@rm -f -- quark-nnue-pure$(SUFFIX)
 	@rm -f -- quark-tcec
 	@rm -f -- quark-nano-bench$(SUFFIX)
-	@rm -f -- quark-mini-bench$(SUFFIX) nnue/build/mini-bench.raw
-	@rm -f -- $(foreach search,teacher effort lmr checks prune reduced adaptive,nnue/build/quark-mini-$(search) nnue/build/quark-mini-$(search)-bench$(SUFFIX))
+	@rm -f -- quark-mini-bench$(SUFFIX) nnue/build/mini-bench.raw nnue/build/mini-tuned.raw
+	@rm -f -- $(foreach search,teacher effort lmr checks prune reduced adaptive tuned,nnue/build/quark-mini-$(search) nnue/build/quark-mini-$(search)-bench$(SUFFIX))
 	@rm -f -- $(BIN_X86_64_V1)
 	@rm -f -- $(BIN_X86_64_V2)
 	@rm -f -- $(BIN_X86_64_V3)

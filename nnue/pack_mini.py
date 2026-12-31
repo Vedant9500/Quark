@@ -46,6 +46,12 @@ def check_meta(net: bytes, meta: str) -> tuple[int, int, int, int, int]:
         raise ValueError("Threat feature metadata does not match the network")
     if flags & 8:
         t_rows = 48 if (flags & 64) else 32
+        if actual.get("PAIRWISE", "0") != "0":
+            raise ValueError("Mini does not support pairwise threat networks")
+        divisor = {0: 4, 16: 1, 32: 2}.get(flags & 48)
+        if (divisor is None or actual.get("EXT_DIV", "4") != str(divisor)
+                or actual.get("THREAT_ROWS", "32") != str(t_rows)):
+            raise ValueError("Threat scale or row count does not match the network")
         if ((flags & ~112) != 12 or enc != 8 or shift != 10 or l1 != 16 or inputs != 768
                 or qa != 256 or out_shift != 32 or h > 256 or not 1 <= buckets <= 16):
             raise ValueError("Unsupported threat network layout")
@@ -127,14 +133,15 @@ def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple
     if not custom:
         if b"nnue::evaluate(" not in source or b"nnue::load_file(" not in source:
             raise ValueError("Expected the NNUE minifier target")
-        use_rt = uses_threats(meta) and enc == 8 and l1 == 16 and shift == 10 and hidden % 32 == 0
+        threats = uses_threats(meta)
+        use_rt = threats and enc == 8 and l1 == 16 and shift == 10 and hidden % 32 == 0
+        m_ed = re.search(r"^#define NNUE_EXT_DIV (\d+)$", meta, re.MULTILINE)
+        ed_def = f"#define NNUE_EXT_DIV {m_ed.group(1)}\n" if threats and m_ed else ""
+        m_tr = re.search(r"^#define NNUE_THREAT_ROWS (\d+)$", meta, re.MULTILINE)
         if use_rt:
             raw_len = len(lzma.decompress(net, format=lzma.FORMAT_ALONE))
             runtime = (ROOT / "nnue/mini_rt.h").read_text()
             runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
-            m_ed = re.search(r"^#define NNUE_EXT_DIV (\d+)$", meta, re.MULTILINE)
-            ed_def = f"#define NNUE_EXT_DIV {m_ed.group(1)}\n" if m_ed else ""
-            m_tr = re.search(r"^#define NNUE_THREAT_ROWS (\d+)$", meta, re.MULTILINE)
             tr_def = f"#define NNUE_THREAT_ROWS {m_tr.group(1)}\n" if m_tr else ""
             defs = (
                 f"#include<bits/stdc++.h>\n"
@@ -144,13 +151,15 @@ def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple
             )
             source = source.replace(b"#include<bits/stdc++.h>\n", b"", 1)
         else:
+            if threats and m_tr and m_tr.group(1) == "48":
+                raise ValueError("48 threat rows require the compact Mini runtime")
             runtime = (ROOT / "nnue/mini_eval.h").read_text()
-            runtime = strip_inactive_blocks(runtime, enc, l1, uses_threats(meta))
+            runtime = strip_inactive_blocks(runtime, enc, l1, threats)
             runtime = re.sub(r"//.*|#pragma once", "", runtime)
             runtime = "\n".join(line.strip() for line in runtime.splitlines() if line.strip())
             defs = (
                 f"#define NNUE_HIDDEN {hidden}\n#define NNUE_S_SHIFT {shift}\n"
-                f"#define NNUE_ENC {enc}\n#define NNUE_L1 {l1}\n#define NNUE_BUCKETS {buckets}\n"
+                f"#define NNUE_ENC {enc}\n#define NNUE_L1 {l1}\n#define NNUE_BUCKETS {buckets}\n{ed_def}"
             )
         source = defs.encode() + runtime.encode() + b"\n" + source
     src = min(
@@ -160,13 +169,14 @@ def pack(net: bytes, meta: str, source: bytes, *, custom: bool = False) -> tuple
         ).stdout for lc in (2, 3) for pb in (0, 1)),
         key=len,
     )
-    # Count both streams from EOF so launcher edits cannot invalidate offsets.
+    # Count from EOF so launcher edits cannot invalidate offsets. Exclude
+    # the network first so the source pipeline never closes on a writer.
     header = (
         '#!/bin/sh\n'
         'set -e\n'
         'D=$(mktemp -d)\n'
         'trap \'rm -f "$D/e" "$D/n";rmdir "$D"\' EXIT\n'
-        f'tail -c {len(src)+len(net)} "$0"|head -c {len(src)}|xz -dc|'
+        f'head -c-{len(net)} "$0"|tail -c {len(src)}|xz -dc|'
         'g++ -O3 -std=c++23 -march=native -xc++ -o"$D/e" -\n'
         f'tail -c {len(net)} "$0"|xz -dc >"$D/n"\n'
         'QUARK_NET="$D/n" "$D/e" "$@";exit\n'

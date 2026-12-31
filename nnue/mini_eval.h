@@ -63,6 +63,11 @@ inline int width() {
 }
 
 #ifdef NNUE_THREATS
+#ifndef NNUE_EXT_DIV
+#define NNUE_EXT_DIV 4
+#endif
+static_assert(NNUE_EXT_DIV == 1 || NNUE_EXT_DIV == 2 || NNUE_EXT_DIV == 4);
+constexpr int threat_shift = NNUE_EXT_DIV == 4 ? 2 : NNUE_EXT_DIV == 2 ? 1 : 0;
 // Lookup tables for the sums of two groups of eight int4 features per side.
 inline int8_t threat_sum[4][256][NNUE_HIDDEN];
 #endif
@@ -249,7 +254,8 @@ inline bool load_bytes(const uint8_t* data, size_t size) {
     std::memcpy(&hdr, data, sizeof(Header));
     if (!hdr.hidden || hdr.num_inputs != ((hdr.flags & 2) ? 384 : 768) ||
 #ifdef NNUE_THREATS
-        hdr.flags != 12 || hdr.encoding != 8 || hdr.s_shift != 10 ||
+        hdr.flags != (12 | (NNUE_EXT_DIV == 2 ? 32 : NNUE_EXT_DIV == 1 ? 16 : 0)) ||
+        hdr.encoding != 8 || hdr.s_shift != 10 ||
 #else
         hdr.flags > 7 ||
 #endif
@@ -425,7 +431,7 @@ inline int32_t evaluate(const Acc& acc, int stm) {
     const int h = width();
 #ifdef NNUE_S_SHIFT
 #ifdef NNUE_THREATS
-    constexpr int shift = NNUE_S_SHIFT + 2;
+    constexpr int shift = NNUE_S_SHIFT + threat_shift;
 #else
     constexpr int shift = NNUE_S_SHIFT;
 #endif
@@ -452,7 +458,7 @@ inline int32_t evaluate(const Acc& acc, int stm) {
             const int c = stm ^ p;
             const auto* a = acc.v[c].data();
 #ifdef NNUE_THREATS
-            // Threat weights have one quarter of the piece-square step.
+            // Bring piece and threat weights to the same integer scale.
             const auto* white = threat_sum[c][flags & 255];
             const auto* black = threat_sum[!c][flags >> 8 & 255];
             const auto* extra1 = threat_sum[c + 2][flags >> 16 & 255];
@@ -472,7 +478,7 @@ inline int32_t evaluate(const Acc& acc, int stm) {
                         _mm256_loadu_si256((const __m256i*)(x + j)),
                         _mm256_loadu_si256((const __m256i*)(y + j))));
                 };
-                v = _mm512_add_epi16(_mm512_slli_epi16(v, 2),
+                v = _mm512_add_epi16(_mm512_slli_epi16(v, threat_shift),
                     _mm512_add_epi16(pair_sum(white, black), pair_sum(extra1, extra2)));
 #endif
                 v = _mm512_slli_epi16(v, 15 - shift);
@@ -487,7 +493,7 @@ inline int32_t evaluate(const Acc& acc, int stm) {
 #else
             for (int j = 0; j < h; ++j) {
 #ifdef NNUE_THREATS
-                const int value = 4 * a[j] + white[j] + black[j] + extra1[j] + extra2[j];
+                const int value = NNUE_EXT_DIV * a[j] + white[j] + black[j] + extra1[j] + extra2[j];
 #else
                 const int value = a[j];
 #endif

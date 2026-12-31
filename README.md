@@ -81,6 +81,8 @@ hand-evaluated baseline.
 `make mini` builds the 32 KiB engine with NNUE, increment-aware clocks and
 persistent history. It uses the bundled network in `nnue/mini/`. To try
 an exported network, run `make mini MINI_NET=nnue/build/mini_net.bin`.
+For Adaptive search with the 128-unit network, run `make mini-tuned`
+and use `nnue/build/quark-mini-tuned`.
 Like Nano, it selects PEXT on BMI2 build hosts. Use
 `make mini MINI_MODE=portable` before moving it to a machine without BMI2.
 It accepts `position startpos moves ...` and

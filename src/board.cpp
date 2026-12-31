@@ -8,9 +8,12 @@
 // Mini uses one thread and loads one network per process. Only the raw
 // evaluation and attack information are reusable across search histories.
 struct EvalEntry {
+    // The slot index already checks the low 19 hash bits. Use those bits
+    // for the signed score and the boolean pressure flag, retaining all
+    // 45 remaining key bits. A zero signature is always a cache miss.
     u64 signature, attacks;
-    i32 value, pressure;
 };
+static EvalEntry eval_cache[524288];
 #endif
 
 struct Board {
@@ -277,7 +280,7 @@ struct Board {
         // rook moves and en passant victims still use the ordinary edits.
 #ifdef QUARK_THREATS
         i32 promote = move_promo(move) ? move_promo(move) * 2 + stm : piece;
-        acc.apply_piece(from, to, piece, promote, board[to]);
+        i32 victim = board[to];
         edit(to, promote, 0);
         edit(from, PIECE_NONE, 0);
 #else
@@ -318,10 +321,16 @@ struct Board {
 #else
 #ifndef OB_TCEC
         __builtin_prefetch(TTABLE + (hash >> TT_SHIFT));
+#ifdef QUARK_THREATS
+        __builtin_prefetch(eval_cache + (hash & 524287));
+#endif
 #endif
 #endif
 
 #ifdef QUARK_THREATS
+        // Overlap the table loads with the main accumulator update. The
+        // en passant or castling edits above use the same orientation.
+        acc.apply_piece(from, to, piece, promote, victim);
         // A king crossing the center changes the orientation of one accumulator.
         if (piece >= WHITE_KING && ((from ^ to) & 4))
             nnue::refresh_side(acc, stm, board);
@@ -533,14 +542,13 @@ struct Board {
 #endif
 #ifdef QUARK_NNUE
 #ifdef QUARK_THREATS
-        static EvalEntry cache[524288];
-        EvalEntry& memo = cache[hash & 524287];
-        if (hash && memo.signature == hash) {
+        EvalEntry& memo = eval_cache[hash & 524287];
+        if (memo.signature && ((memo.signature ^ hash) >> 19) == 0) {
             danger = memo.attacks;
 #ifdef QUARK_ADAPTIVE
-            tactical = memo.pressure;
+            tactical = memo.signature & 65536;
 #endif
-            return memo.value;
+            return i16(memo.signature);
         }
 
         // The low two bytes describe tactical features. Bits 0..4 encode pawn and minor-piece threats,
@@ -626,9 +634,11 @@ struct Board {
         score = score * (145 + 4 * POPCNT(colors[0] | colors[1])) / 240;
 #ifdef QUARK_THREATS
 #ifdef QUARK_ADAPTIVE
-        memo = {hash, danger, score, tactical};
+        if (score == i16(score))
+            memo = {(hash & ~524287ull) | (u64(!!tactical) << 16) | (score & 65535), danger};
 #else
-        memo = {hash, danger, score, 0};
+        if (score == i16(score))
+            memo = {(hash & ~524287ull) | (score & 65535), danger};
 #endif
 #endif
         return score;
