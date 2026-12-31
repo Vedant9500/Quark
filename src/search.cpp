@@ -282,7 +282,9 @@ struct Thread {
         tt.bound &= 3;
 #endif
 #ifdef OB_FULL_NNUE
-        i32 pvnode = is_pv;
+        // Bit 2 marks positions previously searched on the principal variation.
+        i32 pvnode = is_pv || (tt.bound & 4);
+        tt.bound &= 3;
 #endif
         // Convert mate distances from node-relative to root-relative.
         tt.score += abs(tt.score) >= WIN ? (tt.score > 0 ? -ply : ply) : 0;
@@ -375,10 +377,16 @@ struct Thread {
                 // Non-pawn corrhist
                 corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_WHITE] % CORRHIST_SIZE] / 131 +
                 corrhist[board.stm][board.hash_corrhist[HASH_NONPAWN_BLACK] % CORRHIST_SIZE] / 131 +
+#ifdef QUARK_NANO
+                // Nano also updates these entries after a null move.
+                stack_conthist[ply + 3][0][0][0] / CONT_CORR_DIV +
+                stack_conthist[ply + 2][0][1][0] / 210;
+#else
                 // Contcorrhist 1-ply
                 (stack_conthist[ply + 3] != conthist[WHITE_PAWN] ? stack_conthist[ply + 3][0][0][0] / CONT_CORR_DIV : 0) +
                 // Contcorrhist 2-ply
                 (stack_conthist[ply + 2] != conthist[WHITE_PAWN] ? stack_conthist[ply + 2][0][1][0] / 210 : 0);
+#endif
 
             // Use tt score as better eval
             if (tt.key && !excluded && tt.bound != tt.score < eval)
@@ -423,10 +431,14 @@ struct Thread {
 #endif
                 stack_conthist[ply + 4] = conthist[WHITE_PAWN];
 
+#ifdef OB_FULL_NNUE
+                score = -search(child, -beta, -alpha, ply + 1, depth - 4 - depth / 3 - min(3, (eval - beta) / 300));
+#else
 #ifdef QUARK_NNUE
                 score = -search(child, -beta, -alpha, ply + 1, depth - 4 - depth / 3 - min(3, (eval - beta) / 300));
 #else
                 score = -search(child, -beta, -alpha, ply + 1, depth - 4 - depth / 3);
+#endif
 #endif
 
                 if (score >= beta)
@@ -714,10 +726,14 @@ struct Thread {
 #endif
             // Singular extension
 #ifdef OB_CORE
+#ifdef OB_FULL_NNUE
+            if (ply && depth > 5 + pvnode && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#else
 #ifdef QUARK_NNUE
             if (ply && depth > 5 + pvnode && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
 #else
             if (ply && depth > 5 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
+#endif
 #endif
 #else
             if (ply && depth > 3 && !excluded && move == tt.move && tt.depth > depth - 4 && tt.bound && abs(tt.score) < WIN) {
@@ -1032,7 +1048,12 @@ struct Thread {
 #ifdef OB
             slot.store({i16(board.hash), tt.move,
                         i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)),
-                        u8(min(depth, 255)), u8(bound)});
+                        u8(min(depth, 255)),
+#ifdef OB_FULL_NNUE
+                        u8(bound + 4 * pvnode)});
+#else
+                        u8(bound)});
+#endif
 #else
 #ifdef QUARK_NNUE
             TTABLE[slot] = { i16(board.hash), tt.move, i16(best + (abs(best) >= WIN ? (best > 0 ? ply : -ply) : 0)), u8(depth), u8(bound + 4 * pvnode) };
@@ -1190,8 +1211,11 @@ struct Thread {
                 (score >= WIN && depth >= INF - score + 4))
                 STOP++;
 #else
-            if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes) ||
-                (score >= WIN && depth >= INF - score + 4))
+            if (now() > TIME_START + TIME_SOFT * (2 - 1.5 * nodes_table[BEST_MOVE & 4095] / nodes)
+#ifndef QUARK_NANO
+                || (score >= WIN && depth >= INF - score + 4)
+#endif
+            )
 #ifdef QUARK_NANO
                 break;
 #else

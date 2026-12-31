@@ -63,7 +63,21 @@ def xz_best_thorough(data: bytes) -> tuple[bytes, str]:
     return best, best_p
 
 
-def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
+def rebase_i4(base: np.ndarray, delta: np.ndarray, anchor: int):
+    """Move as much as possible of one bucket into the shared int4 table."""
+    baked = base.astype(np.int16) + delta
+    # Each entry must satisfy -8 <= base <= 7 and -8 <= baked[k] - base <= 7.
+    lower = np.maximum(-8, baked.max(axis=0) - 7)
+    upper = np.minimum(7, baked.min(axis=0) + 8)
+    if np.any(lower > upper):
+        raise ValueError("King-bucket weights cannot be represented by int4 base and deltas")
+    new_base = np.clip(baked[anchor], lower, upper).astype(np.int8)
+    new_delta = (baked - new_base).astype(np.int8)
+    np.testing.assert_array_equal(new_base.astype(np.int16) + new_delta, baked)
+    return new_base, new_delta
+
+
+def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True, rebase: bool = False) -> dict:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ckpt["config"]
     sd = {k: v.float().numpy() for k, v in ckpt["state_dict"].items()}
@@ -87,7 +101,8 @@ def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
     assert K in (1, 2, 4, 8)
     assert T in (0, 32)
     assert L1 == 32 and L2 in (0, 32)
-    assert l1_qmax <= 7 and l2_qmax <= 7
+    # Cap L1/L2 at 64 so AVX2 _mm256_maddubs_epi16 (255 * qmax * 2 <= 32767) never saturates.
+    assert l1_qmax <= 64 and l2_qmax <= 64
     assert ext_div in (1, 2, 4)
 
     ft = sd["ft_weight"].copy()
@@ -136,6 +151,8 @@ def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
     l1_w_q = np.clip(np.rint(l1_w / l1_s_eff), -l1_qmax, l1_qmax).astype(np.int8)
     l1_b_q = np.clip(np.rint(sd["l1_bias"] * QA / l1_s_eff), -10**9, 10**9).astype(np.int32)
 
+    l1_i8 = l1_qmax > 7
+    l2_i8 = l2_qmax > 7
     # Quantize L2 (bucketed)
     l2_payload = b""
     l2_s_q = l2_b_q = l2_w_q = None
@@ -151,10 +168,11 @@ def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
         l2_s_eff = l2_s_q.astype(np.float64) / 65536.0
         l2_w_q = np.clip(np.rint(l2_w / l2_s_eff[:, None, None]), -l2_qmax, l2_qmax).astype(np.int8)
         l2_b_q = np.clip(np.rint(sd["l2_bias"] * QA / l2_s_eff[:, None]), -10**9, 10**9).astype(np.int32)
+        l2_w_bytes = l2_w_q.tobytes() if l2_i8 else tf.pack_flat_i4(l2_w_q)
         l2_payload = (
             l2_s_q.astype("<u2").tobytes()
             + l2_b_q.astype("<i4").tobytes()
-            + tf.pack_flat_i4(l2_w_q)
+            + l2_w_bytes
         )
 
     # Quantize output layer (int64 safe)
@@ -178,6 +196,10 @@ def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
     d_q = None
     if K > 1:
         d = sd["ft_delta"][:, :, perm]
+        if d.shape[0] == 1 and K > 1:
+            d_full = np.zeros((K, 768, H), dtype=d.dtype)
+            d_full[0] = d[0]
+            d = d_full
         d_q = np.clip(np.rint(d / s_eff[None, None, :]), -dqmax, dqmax).astype(np.int8)
         flat_b, is_trit = pack_flat_delta_i4(d_q, dqmax)
         if is_trit:
@@ -206,7 +228,15 @@ def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
 
     # Header (32 bytes, QF01)
     ext_bits = {1: 0, 2: 1, 4: 2}[ext_div] << 4
-    flags = (1 if pw else 0) | (2 if dlt_2d else 0) | (4 if dlt_trit else 0) | (8 if ft_i8 else 0) | ext_bits
+    flags = (
+        (1 if pw else 0)
+        | (2 if dlt_2d else 0)
+        | (4 if dlt_trit else 0)
+        | (8 if ft_i8 else 0)
+        | ext_bits
+        | (64 if l1_i8 else 0)
+        | (128 if l2_i8 else 0)
+    )
     hdr = struct.pack(
         "<4sHBBBBBBHBBiHHQ",
         b"QF01", H, K, T, L1, L2, B, flags,
@@ -214,25 +244,37 @@ def export_full(ckpt_path: Path, out_dir: Path, verify: bool = True) -> dict:
     )
     assert len(hdr) == 32
 
-    raw = (
+    l1_w_bytes = l1_w_q.tobytes() if l1_i8 else tf.pack_flat_i4(l1_w_q)
+    head = (
         hdr
         + s_q.astype("<u2").tobytes()
         + b_ft_q.astype("<i2").tobytes()
         + w_out_q.astype("<i2").tobytes()
         + out_b_q.astype("<i4").tobytes()
         + l1_b_q.astype("<i4").tobytes()
-        + tf.pack_flat_i4(l1_w_q)
+        + l1_w_bytes
         + l2_payload
-        + ft_bytes
-        + dlt_bytes
-        + ext_bytes
     )
+    raw = head + ft_bytes + dlt_bytes + ext_bytes
 
     # Verify baked FT range fits cleanly in int8 and AVX-512 mulhrs range
-    max_baked = int(np.abs(ft_q).max()) + (int(np.abs(d_q).max()) if d_q is not None else 0)
+    baked = ft_q.astype(np.int16) + (d_q if d_q is not None else 0)
+    max_baked = int(np.abs(baked).max())
     assert max_baked <= 127, f"baked weight overflow: {max_baked}"
 
     net_xz, best_p = xz_best_thorough(raw)
+    if rebase and not ft_i8 and K > 1 and not dlt_trit:
+        # Compare complete payloads. The original encoding remains a candidate.
+        flat_head = bytearray(head)
+        flat_head[struct.calcsize("<4sHBBBBB")] &= ~2  # clear 2D delta flag
+        for anchor in range(K):
+            base, delta = rebase_i4(ft_q, d_q, anchor)
+            trial = bytes(flat_head) + tf.pack_2d_col_vec(base, 7) + pack_flat_delta_i4(delta, 7)[0] + ext_bytes
+            compressed, params = xz_best_thorough(trial)
+            print(f"int4 base from bucket {anchor}: {len(compressed):,} B")
+            if len(compressed) < len(net_xz):
+                raw, net_xz, best_p = trial, compressed, params
+                ft_q, d_q = base, delta
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_path = out_dir / "full_net.raw"
     xz_path = out_dir / "full_net.bin"
@@ -339,8 +381,10 @@ def main():
     ap.add_argument("ckpt", type=Path)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--no-verify", action="store_true")
+    ap.add_argument("--rebase", action="store_true",
+                    help="Try equivalent int4 king-bucket decompositions and keep the smallest payload")
     args = ap.parse_args()
-    export_full(args.ckpt, args.out_dir, verify=not args.no_verify)
+    export_full(args.ckpt, args.out_dir, verify=not args.no_verify, rebase=args.rebase)
 
 
 if __name__ == "__main__":

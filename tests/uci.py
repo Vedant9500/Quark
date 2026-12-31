@@ -1,12 +1,12 @@
 """Exercise the full engine over a live UCI connection, including early stops."""
 
+import argparse
 import queue
 import subprocess
-import sys
 import threading
 
 
-def check(engine):
+def check(engine, startup_timeout):
     lines = queue.Queue()
 
     def read():
@@ -16,17 +16,17 @@ def check(engine):
     def send(command):
         print(command, file=engine.stdin, flush=True)
 
-    def until(prefix):
+    def until(prefix, timeout=5):
         result = []
         while True:
-            line = lines.get(timeout=5)
+            line = lines.get(timeout=timeout)
             result.append(line)
             if line.startswith(prefix):
                 return result
 
     threading.Thread(target=read, daemon=True).start()
     send("uci")
-    until("uciok")
+    until("uciok", startup_timeout)
     send("setoption name Hash value 0")
     send("position startpos moves e2e4")
     send("go nodes 1")
@@ -104,9 +104,14 @@ def check(engine):
     assert engine.wait(timeout=5) == 0
 
 
-with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("engine")
+parser.add_argument("--startup-timeout", type=float, default=5,
+                    help="Seconds to wait for uciok when the launcher compiles on startup")
+args = parser.parse_args()
+with subprocess.Popen([args.engine], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
     try:
-        check(process)
+        check(process, args.startup_timeout)
     finally:
         if process.poll() is None:
             process.kill()

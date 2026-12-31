@@ -126,7 +126,7 @@ int uci() {
             set_position(tokens);
         } else if (command == "go") {
             stop();
-            generation += 4;
+            generation += TT_GEN_STEP;
             TIME_START = now();
             LIMITS = SearchLimits::parse(tokens, BOARD.stm);
             CLOCK_START = LIMITS.ponder || LIMITS.infinite ? 0 : TIME_START;

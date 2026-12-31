@@ -5,6 +5,7 @@
 /quark-nnue.exe
 /quark-nnue-pure
 /quark-nnue-pure.exe
+/quark-full
 /quark-nano
 /quark-nano-bench
 /quark-nano-bench.exe
@@ -29,3 +30,9 @@ __pycache__/
 *.pyc
 /quark-source.zip
 /quark.bundle
+
+# Lichess bot bridge (cloned upstream; config.yml holds the API token)
+/lichess-bot/
+rust-nano/
+lichess/
+blood-nano/

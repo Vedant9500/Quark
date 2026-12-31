@@ -30,6 +30,13 @@ constexpr int cluster_size = 2;
 #else
 constexpr int cluster_size = 1;
 #endif
+#ifdef OB_FULL_NNUE
+constexpr u8 TT_BOUND_MASK = 7;
+constexpr u8 TT_GEN_STEP = 8;
+#else
+constexpr u8 TT_BOUND_MASK = 3;
+constexpr u8 TT_GEN_STEP = 4;
+#endif
 u8 generation;
 TTEntry* tt_cluster(u64 hash) {
     return TTABLE + ((__uint128_t(hash) * (tt_entries / cluster_size)) >> 64) * cluster_size;
@@ -47,12 +54,12 @@ struct TTProbe {
             TTEntry old = atomic_ref(*candidate).load(memory_order_relaxed);
             if (old.key == i16(hash)) {
                 entry = old;
-                entry.bound &= 3;
+                entry.bound &= TT_BOUND_MASK;
                 slot = candidate;
                 return;
             }
-            // Upper six bits hold a generation in steps of four.
-            int age = u8(generation - (old.bound & ~3));
+            // Upper bits hold a generation in steps of TT_GEN_STEP.
+            int age = u8(generation - (old.bound & ~TT_BOUND_MASK));
             int quality = old.key ? old.depth - age : INT_MIN;
             if (quality < weakest) {
                 weakest = quality;
@@ -64,8 +71,8 @@ struct TTProbe {
     void store(TTEntry value) {
 #ifdef OB_FULL
         TTEntry old = atomic_ref(*slot).load(memory_order_relaxed);
-        if (old.key == value.key && (old.bound & ~3) == generation &&
-            value.bound != BOUND_EXACT && value.depth + 4 < old.depth)
+        if (old.key == value.key && (old.bound & ~TT_BOUND_MASK) == generation &&
+            (value.bound & 3) != BOUND_EXACT && value.depth + 4 < old.depth)
             return;
         value.bound |= generation;
 #endif

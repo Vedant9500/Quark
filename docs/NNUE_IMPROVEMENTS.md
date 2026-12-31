@@ -503,3 +503,181 @@ Upgraded `nnue/train_warm.py` (`--loss-pow`, `--extra-ltb-dir`, `--ltb-mult`, `-
 3. **Test `unfrozen s_q` (`log_ds_ft`/`log_ds_l1`) + `b16` directly on self-play/DAgger data** (`7.34%` `ft` weights currently hit `±7`), keeping `net_xz <= 25,700 B`.
 4. **Verify `u16_o9` on non-increment TCs** if ever tested under sudden-death (`inc = 0`).
 5. **Re-check `curA`/`curD` or `ltb20_ep0` directly against `fin_tm`** only if combining with new features/data.
+
+## 8. Dec 31, 2026 Full 256 KiB NNUE
+
+Candidate 4 is the released network. See [the confirmation results](#86-confirmation-and-release).
+
+**Checkpoint before confirmation.** work was stopped on request after the timed screen of `cand4_h384_clean_6ep` passed (`+20.87 Elo`, 95% CI `[+5.25, +36.57]` over 800 games on the fresh `screen2` slice). The shipped `/mnt/data/Quark/quark-full` was **NOT replaced**; it is still the frozen baseline (`261,195 B`, sha256 `0066d2f2417bb53205890a7d2933fbd8322aaba710dca5a7ae680845f5404b86`). Final fresh-slice confirmation matches, sealed-holdout evaluation, cand4 full runtime/perft verification, and the packed-launcher `tests/uci.py` timeout issue remain unfinished (§8.5).
+
+All session artifacts live under `/mnt/games/quark-full/run_20261231/`; existing `/mnt/games/quark-full/runs`, `/mnt/games/quark-train*`, `export_v1`, PGNs and config were left untouched. Repo edits are limited to `nnue/train_full.py` and `nnue/export_full.py` (plus pre-existing dirty `.gitignore`, `makefile`, `src/search.cpp`, which were preserved).
+
+### 8.1 Frozen baseline
+
+Baseline launcher and reference files were copied to `run_20261231/baseline/` and hashed in `baseline/SHA256SUMS`:
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `quark-full` | 261,195 | `0066d2f2417bb53205890a7d2933fbd8322aaba710dca5a7ae680845f5404b86` |
+| `full_net.bin` | 236,276 | `78c0a1e1bf20bca1568d448020392c30bfa47403e019823267c5e7d9d8ee3ebf` |
+| `full_net.raw` | 449,280 | `c2d19620c5f1f77a15564ae091cd0031fa60517e62f2bf4b7c6ee105f73095cf` |
+| `full_meta.h` | 355 | `d1ba77867c50f7cb1aa12ab6f53deb83bc0684826c51d7f68ec6cb6060e56859` |
+| `best.pt` | 3,718,053 | `c4096170540505e933a48bc68d43b20dc23f84ec482c6b152d72b00fc42fa4f3` |
+| `8moves_v3.pgn` | 8,037,438 | `5835239f88cc2c7511b177c32392a69f3ede21819cf0616f80a7f907cd21d17e` |
+
+Baseline architecture: `H=384, K=2, T=32, ext_div=2, L1=32, L2=32, B=16, Q=7/3/7, pairwise, learn_scale`, 927,553 params. Baseline packed payload: `launcher=244 B + src_xz=24,675 B + net_xz=236,276 B = 261,195 B` (949 B free). Embedded payload verification (`scripts/verify_packed.py`) passed (`embedded_net_xz_exact=true`, `embedded_source_exact=true`, `net_raw_exact=true`).
+
+### 8.2 Data provenance, overlap audit and clean training copies
+
+The original training pool (124 files, 144,665,330 rows) was audited with 128-bit board/feature hashes against all five holdout files (fresh AV `376,605`; LTB curated `132,641`; HF `112,385`; old AV `122,103`; sealed holdout `200,000`; union `943,550` unique boards/features). Full report: `analysis/overlap_full_audit.json`.
+
+- **Original training data DID overlap dev validation:** `49,113` board-pair row matches / `45,861` full-feature matches across 124 files. Unique source rows overlapping any holdout: `45,763` (fresh AV `3,980` in `av`, `23,692` in `avf`, `8,286` in `hf`, `2,083` in `ltbc`, `7,722` in `ltb`). Schema violations: `740` `bad_n` (all in `ltb`/`ltbc`), `0` bad cp, `0` bad piece code.
+- **Clean copies built and reverified with zero overlap:** `train_clean/{av,avf,hf,ltbc,ltb}` + `train_clean/clean_train_manifest.json`; `analysis/clean_train_overlap_verify.json` reports **0 board matches and 0 feature matches** for every group after filtering. Kept rows: `av 24,765,915`, `avf 38,703,443`, `hf 59,606,749`, `ltbc 6,565,237`, `ltb 14,977,483` (total `144,618,827` of `144,665,330`; `45,763` overlap + `740` schema-invalid removed). Sealed-source shards `/mnt/games/quark-train/hf_00053.part` and `hf_00054.part` were withheld from training entirely.
+- **Sealed final holdout:** built once from reserved HF shards `hf_00053..00054` (1,139,281 + 1,134,593 rows), unique board pool 2,273,331; `16,546` pool boards overlapped other sources and were excluded; clean pool 2,256,785; sampled `200,000` rows with seed `20261231`. Files/hashes are frozen in `holdout/sealed_final_holdout.manifest.json` and `holdout/sealed_final_holdout.sha256`:
+  `part` sha256 `619945d460db8552db9bc22e8675b633e59a82c4280d1ce71c95739646454587` (14,000,000 B),
+  `.ext` `7e4aa8b8e0e076f9933dbeeb15254baf1c78082bb91850f31242faa9d6870370`,
+  `.ext4` `672ec164a4ac245f50021b7e24f956f362e5c43f73e271fc46702281456778fc`.
+  The sealed holdout was constructed to have zero overlap with non-reserved sources; it was **not evaluated or used for selection** in this session.
+- **Existing source provenance/format** is documented in §7.1–7.2: AV shards from `Ramora0/chess-av-mates` (DeepMind/Stockfish 16 WDL at ~50 ms/move, converted to cp with `log(p/(1-p))/0.00368208`, STM perspective, CC-BY-4.0); HF/LTB from `Lichess/chess-position-evaluations` (`depth>=20`, White perspective, Lichess-curated). Per-file source paths and sha256s are in `train_clean/clean_train_manifest.json`; full original-source hashes are in `analysis/overlap_full_audit.json`.
+- **New download (not yet trained on):** 100 parquet shards `train-00164..00263-of-00812.parquet` from `Ramora0/chess-av-mates` revision `3edf2f54fe51cedd000ea0cb4cc2bd68745d305d`, URL pattern `https://huggingface.co/datasets/Ramora0/chess-av-mates/resolve/3edf2f54fe51cedd000ea0cb4cc2bd68745d305d/data/` (license CC-BY-4.0, teacher DeepMind/SF16 WDL ~50 ms/move; README saved at `data_av2/README.source.md`). Conversion used the same `convert_av_batch.py` filter (`mate==0`, `0.0001 < p_win < 0.9999`, quiet-strict C++ `convert_av.cpp`, `|cp| < 10000`): `64,979,500` parquet rows → `39,101,490` rows in 34 shards (`data_av2/convert_manifest.json`, including all 100 raw-file URLs/sha256s and 34 output hashes). Cleaning against all five holdouts plus existing clean AV/AVF and within-new board dedup (`analysis/av2_clean_manifest.json`, outputs `train_clean/avf2/`):
+  - raw holdout board matches `25,113` (feature `25,113`; per-holdout hit counts, which can overlap for one row: fresh AV 21,289; ltb curated 407; hf 1,506; old AV 1,424; sealed 586);
+  - existing clean AV/AVF duplicate flags `623,776`; within-new duplicate flags `247,726`; schema-invalid `0`;
+  - kept `38,367,794 / 39,101,490`; post-clean audit `0` holdout board matches, `0` feature matches, `0` schema violations. (The three removal flag counts overlap; union removed = `733,696`.)
+  - `.part.ext4` high 16 bits (mostly nonzero) remain unused; clean copies store the low 16-bit `.ext` only. T=48 semantics of those high bits were never resolved (direct comparison to `extract16.cpp` on `av_00000` matched ~0.01%).
+- **Training code changes** (uncommitted): `nnue/train_full.py` gained `--clean-root` (av/avf/hf/ltbc dirs), `--extra-av-dir`, JSON-safe path serialization, `--single-delta`, and sealed-shard exclusion; `nnue/export_full.py` added single-delta zero-padding. No runtime/search/eval code was changed for candidate 4.
+
+### 8.3 Candidates, ablations and runtime findings
+
+**Cand1 (ineligible disclosure):** H512 single-delta + sparse regs, 3 epochs on **unclean** original data, H512 single-delta. Best FP32 `FR .002586 / LTB .004280 / HF .007053 / BL .003179`; export raw `595,200 B`, `net_xz 169,786 B` (`head 17,929 / ft 132,970 / delta 11,467 / ext 6,772`, delta_zero .9845, dead 2). Not final-eligible because of holdout contamination; disclosed only as exploratory.
+
+**Cand2 (canceled):** H576 full-delta was started on unclean data and canceled before any checkpoint; never exported or matched.
+
+**Cand3 (clean, rejected on timed speed):** `runs/cand3_h576_fd_clean_3ep`, H576/K2/T32/L1=32/L2=32/B16/Q7-3-7, pairwise + learn_scale, 3 epochs on clean 66-shard `av_ltb` mix, sparse delta regs `delta_l1=0.01, delta_tv=0.003`, ~1.38M params. Export `raw 668,160 B`, `net_xz 230,656 B`, `packed 255,572 B` (6,572 B free), sha256 `99dea3a9ccdf71ad172cdd6b0181fb17ba592c27f965eeeffb94bfeb6cfb04aa`. INT dev metrics (fresh/ltb/hf/av): MSE `.002525/.004054/.006918/.002504`, MAE `59.72/64.86/70.14/59.35`, endgame MSE `.003238/.009832/.022809/.003317`. Runtime harness passed (`positions=26665 castling=23 ep=14 promo=25 capture=2492 king_mirror=11678 king_bucket=6047 checks=566 nulls=24881 mismatches=0`), Python scalar reference on 900 dumped positions `900/900 exact`, `max diff 0` int-ref check. But fixed-node (50,000 nodes/move, `diag1.pgn`, 400 games) gained only **+13.03 Elo ±21.31** (candidate W106/D203/L91, baseline score 48.125%; nElo +20.87 ±34.05), while packed `bench` was 2,347,345 vs baseline 2,902,138 NPS (**−19.1%**). Timed screen on `screen1.pgn` (800g, 1+0.01, concurrency 8) lost **−20.00 Elo** (`candidate W147/D460/L193 =47.125%`, 95% CI `[−35.75, −4.33]`, LOS 0.62%; match NPS baseline 3,010,930 vs cand3 2,701,163, **−10.3%**; 0 illegal/timeouts). Rejected: H576 quality gain does not repay runtime cost.
+
+**Runtime prototype (not promoted):** `scripts/full_rt_opt.h` fuses the pairwise AVX-512 activation (removes `act[H]` store/reload) and interleaves L1 VNNI group loads. Microbenchmark XOR/sum matched original (`1220107067` exactly); engine bench node count equal; unpacked NPS ~+3% (`2.35–2.39M → 2.42–2.46M`), warmed microbench ~208→193 ns (~7%). Never promoted or full-runtime verified; candidate 4 intentionally kept the unmodified `nnue/full_rt.h` so its matched binary stays same-runtime as baseline.
+
+**Short clean ablations (`runs/short2_*`, 20 shards, 1 epoch, QAT from start, sparse delta `.01/.003`; logs `logs/short2_*.log`; `--fast-xz` sizes not final):**
+
+| Run | Arch / L1,L2 | Data | FR MSE (MAE) | LTB MSE (MAE) | HF MSE | BL MSE | fast xz |
+| --- | --- | --- | --- | --- | --- | --- | ---: |
+| `short2_h384_l132_base` | H384 32,32 | av_ltb | .003364 (70.83) | .005055 (76.61) | .008374 | .003955 | 226,663 |
+| `short2_h384_l164_l232` | H384 64,32 | av_ltb | .003361 (70.37) | .005045 (75.82) | .008424 | .003950 | 245,455 |
+| `short2_h384_l132_l264` | H384 32,64 | av_ltb | .003367 (70.51) | .004994 (75.42) | .008378 | .003936 | 236,204 |
+| `short2_h384_l164_l264` | H384 64,64 | av_ltb | .003315 (70.01) | .005032 (75.81) | .008407 | .003916 | 261,214 |
+| `short2_h384_l196_l232` | H384 96,32 | av_ltb | .003336 (69.91) | .005019 (75.23) | .008371 | .003925 | 256,810 |
+| `short2_h384_l132_all` | H384 32,32 | all clean | .003619 (73.39) | .004835 (73.48) | .007794 | .004045 | 238,768 |
+| `short2_h448_l132` | H448 32,32 | av_ltb | .003325 (70.06) | .004975 (75.30) | .008297 | .003903 | 264,733 |
+| `short2_h448_l116_l232` | H448 16,32 | av_ltb | .003402 (—) | .005024 (—) | .008439 | .003970 | 255,298 |
+| `short2_h448_l116_l216` | H448 16,16 | av_ltb | .003474 (—) | .004977 (—) | .008403 | .004000 | 243,132 |
+| `short2_h448_l132_all` | H448 32,32 | all clean | .003593 (73.01) | .004839 (73.86) | .007809 | .004030 | 278,092 |
+| `short2_h512_l116_l232` | H512 16,32 | av_ltb | .003383 (—) | .005070 (—) | .008405 | .003973 | 288,683 |
+| `short2_h512_l132_all` | H512 32,32 | all clean | .003538 (72.39) | .004786 (73.04) | .007732 | .003975 | 315,777 |
+
+Short-run lesson: mixing all clean data substantially improves LTB/HF but hurts fresh AV at 1 epoch; L1/L2 widening gave tiny fresh-AV differences; fast-xz short sizes are not predictive of long-run sparse-delta size. Long clean H384 training was therefore the zero-runtime-cost experiment.
+
+### 8.4 Candidate 4 — current finalist (timed screen passed, not yet promoted)
+
+**Training.** `runs/cand4_h384_clean_6ep` (script `scripts/train_cand4_h384_clean_6ep.sh`), exactly baseline architecture `H384 K2 T32 ext_div2 L1=32 L2=32 B16 Q7/3/7 pairwise learn_scale`, 927,553 params, on clean `av_ltb` (66 shards/epoch: clean `av` 21 + `avf` 33 + `ltbc`×2 12, ~76.6M rows/epoch), 6 epochs, batch 16384, lr 0.002 cosine→5e-5, wd 1e-4, ema 0.999, regs `tv 6e-4 / mir 3e-4 / l1 1.5e-4 / delta_l1 0.003 / delta_tv 0.001 / ext_l1 5e-5 / l1w 1e-4`, seed 42, eval every 22 shards, QAT warmup frac 0.33 quantile 0.998. Final history ep5 s66 step 28314, `seen 459,598,992`, wall `1327.5 s` (~22 min on RTX 4060). Best checkpoint `runs/cand4_h384_clean_6ep/best.pt` = epoch5 end.
+
+**Export / size** (`exports/cand4_h384_clean_6ep`, `packed/cand4_h384_clean_6ep/quark-full`):
+
+| Artifact | Baseline | Cand3 H576 | Cand4 H384 |
+| --- | ---: | ---: | ---: |
+| raw net bytes | 449,280 | 668,160 | 449,280 |
+| exported `net_xz` (`preset=9e,lc=3,lp=0,pb=1`) | 236,276 | 230,656 | 205,162 |
+| packed launcher | 261,195 (949 free) | 255,572 (6,572 free) | **230,080 (32,064 free)** |
+| header / src_xz / net_xz | 244 / 24,675 / 236,276 | 244 / 24,672 / 230,656 | 244 / 24,674 / 205,162 |
+| packed sha256 | `0066d2…4b86` | `99dea3a9…b04aa` | `5cc19e15f829829f64df29d8e0ff7aabe7d83cf20317e3ee9d9a8fb113e476a9` |
+| net_raw sha256 | `c2d196…95cf` | `2aa62331…ecc31c` | `4b9bbcaf938297a74b4047bc9bd36a3733696540ff228bb79cdd17d1644eae08` |
+| net_xz sha256 | `78c0a1…3ebf` | `d29a09c3…` | `ffa59c1dd76c0426287c94df9853ce4563863eb885ba9396b0a3d5855b1808a2` |
+| src_xz sha256 | — | `5a0d0b5e…` | `bbeac5b37f5ecf3dad8888ddec0e2d42c94ff932626faa528026a4beae5f169e` |
+
+Cand4 export details: delta flat encoding won (`94,819` vs 2D `102,619 B`), `max_baked=10`; training summary compressed components (fast measurement 205,027 B): head 16,687 / ft 87,830 / delta 95,082 / ext 5,131; `ft_zero=0.2071`, `ft_clip=0.1182`, `delta_zero=0.7266`, `ext_zero=0.2573`, dead neurons `4` (baseline summary: delta_xz 124,764, delta_zero .5809, dead 8; more aggressive sparse delta regs shrank delta by ~30 KB with no size pressure). Embedded-payload verification passed: `embedded_net_xz_exact=true`, `embedded_source_exact=true`, `net_raw_exact=true`; source decompressed sha256 `4a98195fb72589d93e9ca4ac0456f31963b5bb25576426203756bf03d9bd353d`; packed sha256 above.
+
+**Dev validation metrics (int exported net, `scripts/eval_nnue.py`; baseline `analysis/baseline_int_metrics.json`, cand4 `analysis/cand4_h384_clean_6ep_int_metrics.json`):**
+
+| Set | Baseline MSE / MAE450 / EG-MSE | Cand3 H576 MSE / MAE450 / EG-MSE | Cand4 H384 MSE / MAE450 / EG-MSE |
+| --- | --- | --- | --- |
+| fresh AV | .002615 / 61.42 / .003264 | .002525 / 59.72 / .003238 | **.002537 / 60.44 / .003148** |
+| LTB curated | .004171 / 66.05 / .010254 | .004054 / 64.86 / .009832 | **.004036 / 64.81 / .009907** |
+| HF | .006957 / 71.02 / .022660 | .006918 / 70.14 / .022809 | **.006777 / 69.79 / .022109** |
+| old AV | .002606 / 61.17 / .003317 | .002504 / 59.35 / .003317 | **.002518 / 60.19 / .003178** |
+
+Cand4 int prediction diagnostics (`fresh/ltb/hf/av`): `pred_std 407.0/158.0/200.7/398.0`, range `[-1593,1458]/[-1305,1162]/[-1392,1448]/[-1593,1458]`, clip_hi `6.08/5.89/6.13/6.14%` (baseline `8.12/7.93/8.20/8.22%`), a8_hi `0.26/0.15/0.17/0.26%` (baseline `1.09/0.95/1.00/1.09%`), `pred_abs_gt2000_pct=0` on fresh, `max_baked=10`, 4 dead neurons. Cand4 fresh phase MAE450 (`opening_29_32 / middlegame_17_28 / endgame_le16 / endgame_le10`) = `42.80 / 63.89 / 73.97 / 76.46` (baseline `43.35 / 64.75 / 76.03 / 78.42`); fresh piece-count MAE450 bins `2-5..30-32` = `52.53, 85.28, 76.12, 71.61, 72.17, 67.43, 55.63, 40.40` (baseline `54.90, 87.07, 78.76, 73.27, 73.30, 68.24, 56.28, 40.92`). Full per-phase/per-piece/per-cp statistics for all four sets are in the JSON files.
+
+**FP32 vs QAT vs exported int** (`analysis/cand4_h384_clean_6ep_fp32_eval.log`):
+
+| Mode | fresh MSE / MAE | LTB MSE / MAE | HF MSE / MAE | old AV MSE / MAE |
+| --- | --- | --- | --- | --- |
+| plain FP32 | .002769 / 65.18 | .004352 / 70.33 | .006847 / 75.22 | .002739 / 64.88 |
+| QAT (fake-quant eval) | .002529 / 60.43 | .004059 / 65.29 | .006774 / 70.14 | .002510 / 60.19 |
+| exported int | .002537 / 60.44 | .004036 / 64.81 | .006777 / 69.79 | .002518 / 60.19 |
+
+Baseline plain FP32 fresh `.003035/70.35`, QAT `.002604/61.33`, int `.002615/61.42`; QAT-vs-int gap is small in both. The main quality lesson: a clean 6-epoch H384 run improves every dev set by ~2.5–3.5% MSE and cuts compressed delta size ~30 KB, while keeping identical runtime width.
+
+**Timed screen result — cand4 vs frozen baseline (fresh `screen2.pgn`):**
+
+```
+scripts/run_match.sh cand4_h384_clean_6ep screen2 1+0.01 openings/screen2.pgn 400 8 \
+  packed/cand4_h384_clean_6ep/quark-full
+```
+Configuration: fastchess, `tc=1+0.01`, 1 thread, Hash 8 MB, 2 engines, `-rounds 400 -repeat -concurrency 8 -openings file=openings/screen2.pgn format=pgn order=sequential`, resign `movecount=5 score=800 twosided=false`, draw `movenumber=40 movecount=8 score=10`, `-startup-ms 30000` (added after an unrelated concurrent `cargo build` saturated the host and caused a zero-game startup-timeout attempt; that attempt wrote an empty PGN and is not counted). Opening slice `screen2` sha256 `066cfe0ec6c233bbea5f0699c899972fe2760dcfed982e620da533f3ba02097f`, 400 previously unused indices, disjoint from `screen1/smoke/diag1/final*`; final audit: all 400 openings seen exactly twice, 800 games matched, 0 mismatches.
+
+- Candidate perspective: **W 193 / D 462 / L 145**, score **53.00% (424/800)**, **Elo +20.87**, 95% CI **[+5.25, +36.57]**, **LOS 99.56%**.
+- Zero illegal games, zero illegal moves, zero forfeits/missing terminations, zero timeouts; terminations: normal 433, adjudication 367. PGN `/mnt/games/quark-full/run_20261231/matches/cand4_h384_clean_6ep_screen2/games.pgn`; analysis `…/analysis.json` / `analysis.txt`.
+- Engine-reported NPS: baseline mean 3,342,202.7 (median 2,926,250, moves 52,929), cand4 mean 3,322,760.1 (median 2,914,141, moves 52,902) — runtime essentially unchanged (−0.6% mean, within noise), consistent with the sparse compact net on the same runtime path.
+- Match-side perspective pitfall: fastchess reports the first-listed engine (`Baseline`) in its summary lines (`Baseline W145/D462/L193`, −20.87 for Baseline), which is cand4's `+20.87` after swapping signs.
+
+**What was actually verified for cand4:** export succeeded; `parse_net.py` layout matches baseline; packed payload exact (see above); packed startup produced UCI output. **Not yet verified:** full `verify_candidate.sh` runtime harness/incremental-refresh/random-special-move dump and Python scalar ref, packed perft smoke, 1- and 4-thread checks, `tests/uci.py`. The packed launcher compiles its embedded source at startup with `g++ -O3 -std=c++23 -march=native -pthread`; single-start timing is **cand4 5.21 s** / **baseline 5.33 s**, so `tests/uci.py`'s 5 s startup timeout fails (`queue.Empty` at `until("uciok")`) for both packed launchers. This is a launcher/startup-validation blocker, not an engine correctness result; baseline packed also fails the same timeout. Need to resolve (e.g. faster launcher compile or cache) without changing engine runtime behavior before final promotion. Also note cand4 smoke/match used shell `-startup-ms 30000` only for fastchess; no other startup fix has been made yet.
+
+### 8.5 Original confirmation plan
+
+1. Run full cand4 correctness verification on packed artifact: `scripts/verify_candidate.sh cand4_h384_clean_6ep` (runtime harness, scalar ref, embedded payload, perft, bench, packed UCI smoke), plus tests/uci.py and 1/4-thread checks; resolve packed 5.2 s compile vs 5 s test timeout (documented baseline-identical failure; candidate and baseline compile times are 5.21 s vs 5.33 s).
+2. Evaluate sealed holdout **once** with cand4 exported net and record metrics (never used in selection so far). `holdout/sealed_final_holdout.part` is frozen and unused.
+3. Run fresh final confirmation matches on untouched slices: `openings/final1.pgn` (sha `015d13c0…`, 1000 openings → 2000 games at 1+0.01) and `openings/final2.pgn` (sha `363df729…`, 200 openings → 400 games at 2+0.02), same 1 thread/Hash 8/paired colors/adjudication and no background CPU; enough games for 95% CI lower bound >0. If final artifact bytes change (e.g. launcher fix), freeze and re-audit the exact final binary before final matches.
+4. Only if the gate passes: back up/label baseline, replace `/mnt/data/Quark/quark-full` with the exact validated cand4 packed binary, rerun size/UCI/perft/repo tests, confirm baseline hashes unchanged, and append final numbers. If final gate fails, leave shipped baseline untouched and report failure; do not promote on MSE alone.
+
+**Available next candidate (not started):** `scripts/train_cand5_h384_av2_4ep.sh` is prepared (`--extra-av-dir train_clean/avf2`, H384 same runtime, 4 epochs on 100 clean shards/epoch ≈ same total shard-passes as cand4, with new AV 38.37M unique rows); `train_full.py --extra-av-dir` support is implemented but untrained/untested at full run. Long clean H384 already produced a timed win at zero runtime cost; if cand4 fails final confirmation, cand5 is the natural next clean-H384 data-expansion experiment. Keep `docs` updated with negative results too (cand3 timed failure, short-run noise, launcher timeout).
+
+### 8.6 Confirmation and release
+
+I promoted the 384-unit network from `cand4_h384_clean_6ep` after
+2,400 fresh games against the frozen Full baseline in §8.1. The two
+engines used the same search and evaluation code. The earlier 800-game
+screen is excluded from these results.
+
+| Time control | Opening pairs | Wins | Draws | Losses | Elo | Paired 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1+0.01 | 1,000 | 497 | 1,118 | 385 | +19.48 | +9.65 to +29.34 |
+| 2+0.02 | 200 | 80 | 247 | 73 | +6.08 | −15.84 to +28.05 |
+| Combined | 1,200 | 577 | 1,365 | 458 | +17.24 | +8.27 to +26.23 |
+
+Each engine used one thread and 8 MiB hash. Fastchess ran eight games
+concurrently with the §8.4 adjudication settings. Every opening was
+played once per color and matched its assigned opening sequence. The
+two sets had no duplicate move sequences, illegal games or forfeits.
+The combined estimate weights each pair equally, so the faster match
+accounts for five sixths of the result. The slower match alone was
+inconclusive.
+
+Candidate pair counts from zero to two points were 41, 253, 520, 318
+and 68. The interval uses the sample standard error of the mean pair
+score, normalized to 0–1, with the endpoints transformed to Elo.
+The PGNs, opening files, `pairs.py` and `paired.log` are in the local
+`nnue/build/full-freeze/` directory.
+
+The sealed 200,000-position sample gave WDL MSE 0.006987, endgame MSE
+0.020355 and MAE 71.59 cp on the 176,926 positions within 450 cp.
+The incremental runtime matched all 26,665 reference positions and
+the scalar check matched 900 of 900. Packed perft counts were 197,281,
+217 and 548 for the starting, en passant and promotion cases. Bench
+searched 1,689,518 nodes on the test machine. The one- and four-thread
+UCI checks passed.
+
+Run `make check-full` to rebuild from `nnue/full/` and test the launcher.
+Only the initial UCI handshake gets the 30-second startup allowance for
+compilation. Later responses keep their five-second timeout. The native
+rebuild matched the tested 230,080-byte launcher exactly, leaving 32,064
+bytes free. Its SHA-256 is
+`5cc19e15f829829f64df29d8e0ff7aabe7d83cf20317e3ee9d9a8fb113e476a9`.
+All §8.1 backup checksums still match.

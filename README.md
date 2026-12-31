@@ -59,7 +59,23 @@ a subset of UCI. Both builds generate all four promotions and count three
 occurrences for a repetition draw during search. The full engine also detects
 insufficient material and hashes en passant only when a legal capture exists.
 
+## Quark Full · 256 KiB
+
+On Linux, run `make full` to pack the engine and the 384-unit NNUE in
+`nnue/full/` into `./quark-full`. The launcher needs xz and a C++23 g++
+on the playing machine. Allow time for compilation when starting it.
+`make check-full` builds the launcher and runs the UCI tests.
+
+To test another network without replacing the release, use
+`make check-full FULL_NET=path/to/full_net.bin FULL_OUT=./candidate`
+with the matching `full_meta.h` beside the weights.
+See [the Full results](docs/NNUE_IMPROVEMENTS.md#86-confirmation-and-release).
+
 ## Nano, mini, and tests
+
+For the [frozen Nano and tuned Mini builds](docs/COMPACT.md), run
+`python3 tests/frozen.py --out compact-release` from the repository root.
+This checks the size and SHA-256 of each launcher before copying it.
 
 On Linux, `make nano` builds the 4 KiB `quark-nano` launcher. Building nano
 and TCEC requires Bash, Python 3 with the `brotli` module, and the `brotli`

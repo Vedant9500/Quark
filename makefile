@@ -41,6 +41,18 @@ check-nnue: embed-net
 	python3 tests/uci.py ./nnue/build/test$(SUFFIX)
 	python3 nnue/test_nnue.py
 
+FULL_NET ?= nnue/full/full_net.bin
+FULL_META ?= $(dir $(FULL_NET))full_meta.h
+FULL_MODE ?= native
+FULL_OUT ?= quark-full
+
+.PHONY: full check-full
+full:
+	python3 nnue/pack_full.py --net "$(FULL_NET)" --meta "$(FULL_META)" --mode $(FULL_MODE) --out "$(FULL_OUT)"
+
+check-full: full
+	python3 tests/uci.py "$(abspath $(FULL_OUT))" --startup-timeout 30
+
 NANO_MODE ?= native
 nano: minifier
 	./compress.sh quark-nano $(NANO_MODE)
@@ -100,11 +112,17 @@ minifier:
 check:
 	./check.sh
 
+# Play the QuarkChess bot on Lichess (see lichess/README.md). Passes extra
+# args through, e.g. `make lichess ARGS=-u` for the one-time BOT upgrade.
+lichess:
+	bash lichess/run.sh $(ARGS)
+
 tuner:
 	g++ -DUNICODE -O3 -std=c++23 $(OSFLAG) tuner/chess/*.cpp tuner/*.cpp -o tune$(SUFFIX)
 
 clean:
 	@rm -f -- $(EXE)$(SUFFIX)
+	@rm -f -- quark-full
 	@rm -f -- quark-nano
 	@rm -f -- quark-mini
 	@rm -f -- quark-nnue$(SUFFIX)

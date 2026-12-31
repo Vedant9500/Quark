@@ -68,6 +68,7 @@ alignas(64) static int32_t OUT_B[B];
 alignas(64) static int32_t LB1[L1];
 static int32_t OM = 0;
 static uint16_t LS1 = 0;
+static int32_t cap1, cap2[B];
 static uint8_t KB_MAP[64];
 
 inline void init_kb_map() {
@@ -174,6 +175,8 @@ inline bool load_bytes(const uint8_t* D, size_t n) {
     bool dlt_2d = flags & 2;
     bool dlt_trit = flags & 4;
     bool ft_i8 = flags & 8;
+    bool l1_i8 = flags & 64;
+    bool l2_i8 = flags & 128;
 
     size_t o = 32;
     auto take = [&](void* dst, size_t bytes) -> bool {
@@ -190,14 +193,14 @@ inline bool load_bytes(const uint8_t* D, size_t n) {
     if (!take(SQ, H * 2) || !take(BF, H * 2) || !take(WO, B * L_OUT * 2) ||
         !take(OUT_B, B * 4) || !take(LB1, L1 * 4)) return false;
 
-    // L1 weights: int4 packed (L1_IN * L1)
-    size_t l1_bytes = (size_t(L1_IN) * L1 + 1) / 2;
+    // L1 weights: int8 flat (flag 64) or int4 packed (L1_IN * L1)
+    size_t l1_bytes = l1_i8 ? (size_t(L1_IN) * L1) : ((size_t(L1_IN) * L1 + 1) / 2);
     if (o + l1_bytes > n) return false;
     memset(LW1, 0, sizeof(LW1));
     for (int j = 0; j < L1_IN; ++j) {
         for (int k = 0; k < L1; ++k) {
             size_t idx = size_t(j) * L1 + k;
-            int8_t v = int8_t(((D[o + (idx >> 1)] >> (4 * (idx & 1))) & 15) - 8);
+            int8_t v = l1_i8 ? int8_t(D[o + idx]) : int8_t(((D[o + (idx >> 1)] >> (4 * (idx & 1))) & 15) - 8);
 #if defined(__AVX512VNNI__) && (NNUE_L1 == 32)
             // Group into chunks of 4 inputs x 16 outputs for _mm512_dpbusd_epi32
             int grp = k >> 4;
@@ -212,14 +215,14 @@ inline bool load_bytes(const uint8_t* D, size_t n) {
 
 #if NNUE_L2 > 0
     if (!take(LS2, B * 2) || !take(LB2, B * L2 * 4)) return false;
-    size_t l2_bytes = (size_t(B) * L1 * L2 + 1) / 2;
+    size_t l2_bytes = l2_i8 ? (size_t(B) * L1 * L2) : ((size_t(B) * L1 * L2 + 1) / 2);
     if (o + l2_bytes > n) return false;
     memset(LW2, 0, sizeof(LW2));
     for (int bk = 0; bk < B; ++bk) {
         for (int l = 0; l < L1; ++l) {
             for (int k = 0; k < L2; ++k) {
                 size_t idx = (size_t(bk) * L1 + l) * L2 + k;
-                int8_t v = int8_t(((D[o + (idx >> 1)] >> (4 * (idx & 1))) & 15) - 8);
+                int8_t v = l2_i8 ? int8_t(D[o + idx]) : int8_t(((D[o + (idx >> 1)] >> (4 * (idx & 1))) & 15) - 8);
 #if defined(__AVX512VNNI__) && (NNUE_L2 == 32)
                 int grp = k >> 4;
                 int kk = k & 15;
@@ -280,6 +283,13 @@ inline bool load_bytes(const uint8_t* D, size_t n) {
         o += ext_bytes;
     }
 
+    // Saturation starts no later than ceil(256 * 65536 / scale).
+    // Clamping there first keeps the rounded product in a signed 32-bit lane.
+    cap1 = (1 << 24) / std::max(1, int(LS1)) + 1;
+#if NNUE_L2 > 0
+    for (int i = 0; i < B; ++i)
+        cap2[i] = (1 << 24) / std::max(1, int(LS2[i])) + 1;
+#endif
     return o == n;
 }
 
@@ -390,15 +400,38 @@ inline void refresh_side(Acc& a, int side, const uint8_t bd[64], int ksq) {
     }
 }
 
+#if defined(__AVX512VNNI__)
+// Reuse each broadcast for both halves of the 32 outputs.
+template<int N>
+inline void dot32(const uint8_t* inputs, const int8_t* weights, int32_t* dots) {
+    __m512i sums[2][4]{};
+    for (int j = 0; j < N; j += 16) {
+        for (int i = 0; i < 4; ++i) {
+            int32_t word;
+            memcpy(&word, inputs + j + i * 4, 4);
+            auto input = _mm512_set1_epi32(word);
+            for (int g = 0; g < 2; ++g) {
+                auto w = _mm512_loadu_si512(weights + (g * N + j + i * 4) * 16);
+                sums[g][i] = _mm512_dpbusd_epi32(sums[g][i], input, w);
+            }
+        }
+    }
+    for (int g = 0; g < 2; ++g) {
+        auto* t = sums[g];
+        _mm512_storeu_si512(dots + g * 16,
+            _mm512_add_epi32(_mm512_add_epi32(t[0], t[1]), _mm512_add_epi32(t[2], t[3])));
+    }
+}
+#endif
+
 inline int32_t evaluate(const Acc& a, int stm, uint64_t fl) {
     alignas(64) uint8_t a8[L1_PAD]{};
     constexpr int HALF = PW ? (H / 2) : H;
 
     for (int p = 0; p < 2; ++p) {
         int c = stm ^ p;
-        alignas(64) int16_t act[H];
 #if defined(__AVX512BW__) && (NNUE_S_SHIFT == 10) && (NNUE_HIDDEN % 32 == 0)
-        for (int j = 0; j < H; j += 32) {
+        auto activate = [&](int j) {
             auto v = _mm512_slli_epi16(_mm512_load_si512(a.v[c] + j), ES);
             if constexpr (T > 0) {
                 auto t0 = _mm256_loadu_si256((const __m256i*)(TS[c][fl & 255] + j));
@@ -415,23 +448,18 @@ inline int32_t evaluate(const Acc& a, int stm, uint64_t fl) {
                 v, _mm512_xor_si512(_mm512_load_si512(SQ + j), _mm512_set1_epi16(-32768))));
             x = _mm512_max_epi16(_mm512_adds_epi16(x, _mm512_load_si512(BF + j)), _mm512_setzero_si512());
             x = _mm512_min_epi16(x, _mm512_set1_epi16(256));
-            _mm512_store_si512(act + j, x);
-        }
-        if constexpr (PW) {
-            for (int j = 0; j < HALF; j += 32) {
-                auto lo = _mm512_slli_epi16(_mm512_load_si512(act + j), 7);
-                auto hi = _mm512_slli_epi16(_mm512_load_si512(act + j + HALF), 7);
-                _mm256_storeu_si256((__m256i*)(a8 + p * HALF + j),
-                    _mm512_cvtusepi16_epi8(_mm512_srli_epi16(_mm512_mulhi_epu16(lo, hi), 6)));
-            }
-        } else {
-            for (int j = 0; j < H; j += 32) {
-                auto x = _mm512_slli_epi16(_mm512_load_si512(act + j), 7);
-                _mm256_storeu_si256((__m256i*)(a8 + p * H + j),
-                    _mm512_cvtusepi16_epi8(_mm512_srli_epi16(_mm512_mulhi_epu16(x, x), 6)));
-            }
+            return _mm512_slli_epi16(x, 4);
+        };
+        // Each factor is in [0,256]. Shifting both by four and taking the
+        // unsigned high half computes floor(a * b / 256) directly.
+        for (int j = 0; j < HALF; j += 32) {
+            auto lo = activate(j);
+            auto hi = PW ? activate(j + HALF) : lo;
+            auto pair = _mm512_mulhi_epu16(lo, hi);
+            _mm256_storeu_si256((__m256i*)(a8 + p * HALF + j), _mm512_cvtusepi16_epi8(pair));
         }
 #else
+        alignas(64) int16_t act[H];
         for (int j = 0; j < H; ++j) {
             int32_t ts = 0;
             if constexpr (T > 0) {
@@ -461,19 +489,7 @@ inline int32_t evaluate(const Acc& a, int stm, uint64_t fl) {
     int bk = std::clamp((int(a.pc) - 2) / (32 / B), 0, B - 1);
     int32_t dot1[L1]{};
 #if defined(__AVX512VNNI__) && (NNUE_L1 == 32)
-    for (int grp = 0; grp < 2; ++grp) {
-        __m512i sm[4]{};
-        const int8_t* lw = LW1 + grp * (L1_PAD * 16);
-        for (int j = 0; j < L1_PAD; j += 16) {
-            for (int i = 0; i < 4; ++i) {
-                int32_t wd;
-                memcpy(&wd, a8 + j + i * 4, 4);
-                sm[i] = _mm512_dpbusd_epi32(sm[i], _mm512_set1_epi32(wd), _mm512_loadu_si512(lw + (j + i * 4) * 16));
-            }
-        }
-        _mm512_storeu_si512(dot1 + grp * 16,
-            _mm512_add_epi32(_mm512_add_epi32(sm[0], sm[1]), _mm512_add_epi32(sm[2], sm[3])));
-    }
+    dot32<L1_PAD>(a8, LW1, dot1);
 #elif defined(__AVX2__)
     const __m256i ones16 = _mm256_set1_epi16(1);
     for (int k = 0; k < L1; ++k) {
@@ -503,25 +519,14 @@ inline int32_t evaluate(const Acc& a, int stm, uint64_t fl) {
 #if NNUE_L2 > 0
     alignas(64) uint8_t h1_8[L2_PAD]{};
     for (int k = 0; k < L1; ++k) {
-        int64_t h1 = std::clamp((int64_t(LB1[k] + dot1[k]) * LS1 + 32768) >> 16, int64_t(0), int64_t(256));
+        int x = std::clamp(LB1[k] + dot1[k], 0, cap1);
+        int h1 = std::min(256, (x * LS1 + 32768) >> 16);
         int32_t sq = int32_t((h1 * h1) >> 8);
         h1_8[k] = uint8_t(sq > 255 ? 255 : sq);
     }
     int32_t dot2[L2]{};
 #if defined(__AVX512VNNI__) && (NNUE_L2 == 32)
-    for (int grp = 0; grp < 2; ++grp) {
-        __m512i sm[4]{};
-        const int8_t* lw = LW2[bk] + grp * (L2_PAD * 16);
-        for (int j = 0; j < L2_PAD; j += 16) {
-            for (int i = 0; i < 4; ++i) {
-                int32_t wd;
-                memcpy(&wd, h1_8 + j + i * 4, 4);
-                sm[i] = _mm512_dpbusd_epi32(sm[i], _mm512_set1_epi32(wd), _mm512_loadu_si512(lw + (j + i * 4) * 16));
-            }
-        }
-        _mm512_storeu_si512(dot2 + grp * 16,
-            _mm512_add_epi32(_mm512_add_epi32(sm[0], sm[1]), _mm512_add_epi32(sm[2], sm[3])));
-    }
+    dot32<L2_PAD>(h1_8, LW2[bk], dot2);
 #elif defined(__AVX2__)
     const __m256i h1v = _mm256_loadu_si256((const __m256i*)h1_8);
     for (int k = 0; k < L2; ++k) {
@@ -541,12 +546,14 @@ inline int32_t evaluate(const Acc& a, int stm, uint64_t fl) {
     }
 #endif
     for (int k = 0; k < L2; ++k) {
-        int64_t h2 = std::clamp((int64_t(LB2[bk * L2 + k] + dot2[k]) * LS2[bk] + 32768) >> 16, int64_t(0), int64_t(256));
+        int x = std::clamp(LB2[bk * L2 + k] + dot2[k], 0, cap2[bk]);
+        int h2 = std::min(256, (x * LS2[bk] + 32768) >> 16);
         sum += h2 * h2 * WO[bk * L2 + k];
     }
 #else
     for (int k = 0; k < L1; ++k) {
-        int64_t h1 = std::clamp((int64_t(LB1[k] + dot1[k]) * LS1 + 32768) >> 16, int64_t(0), int64_t(256));
+        int x = std::clamp(LB1[k] + dot1[k], 0, cap1);
+        int h1 = std::min(256, (x * LS1 + 32768) >> 16);
         sum += h1 * h1 * WO[bk * L1 + k];
     }
 #endif
@@ -782,8 +789,10 @@ struct SearchStack {
         }
         uint64_t fl = compute_threats(board, &danger, &tactical);
         int32_t score = evaluate(get(ply, board), board.stm, fl);
-        // Material scaling from Mini (damps inflated AV endgame scores)
-        score = score * (145 + 4 * POPCNT(board.colors[0] | board.colors[1])) / 240;
+        // Removed Mini's leftover material scaling (score * (145 + 4 * pc) / 240):
+        // Full already has 16 piece-count output buckets and is calibrated directly
+        // in centipawns. Re-scaling down to 0.67x in endgames worsened fresh_av WDL
+        // MSE by +24.7% (0.002415 -> 0.003012), hf by +5.8%, and cost ~13.9 Elo on q7.
         e = {board.hash, danger, score, tactical};
         return score;
     }

@@ -44,19 +44,18 @@ OUT_SHIFT = 32
 S_SHIFT = 10
 
 
-def load_part_ext16(part_path: Path, max_rows: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def load_part_ext16(part_path: Path, max_rows: int = 0, offset: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Load .part (70B/row) + .ext (2B/row) or low-16 of .ext4 (4B/row)."""
-    raw = np.fromfile(part_path, dtype="<u2").reshape(-1, 35)
+    count = max_rows or -1
+    raw = np.fromfile(part_path, dtype="<u2", offset=offset * 70,
+                      count=35 * max_rows if max_rows else -1).reshape(-1, 35)
     ext_path = Path(str(part_path) + ".ext")
     if ext_path.exists():
-        ext = np.fromfile(ext_path, dtype="<u2")
+        ext = np.fromfile(ext_path, dtype="<u2", offset=offset * 2, count=count)
     else:
-        ext4 = np.fromfile(str(part_path) + ".ext4", dtype="<u4")
+        ext4 = np.fromfile(str(part_path) + ".ext4", dtype="<u4", offset=offset * 4, count=count)
         ext = (ext4 & np.uint32(0xFFFF)).astype("<u2")
     assert len(raw) == len(ext), f"size mismatch: {part_path} ({len(raw)} vs {len(ext)})"
-    if max_rows and len(raw) > max_rows:
-        raw = raw[:max_rows]
-        ext = ext[:max_rows]
     cp = raw[:, 0].view("<i2").copy()
     n = raw[:, 1].astype(np.uint8)
     feat16 = raw[:, 2].astype(np.uint32)
@@ -134,6 +133,21 @@ def ste_round_clamp(x: torch.Tensor, qmax: int) -> torch.Tensor:
     return xc + (xc.round() - xc).detach()
 
 
+def ste_round(x: torch.Tensor) -> torch.Tensor:
+    return x + (x.round() - x).detach()
+
+
+def clip_qa(x: torch.Tensor) -> torch.Tensor:
+    """The runtime adds half a unit before shifting, including at exact ties."""
+    x = x.clamp(0, 256)
+    return x + ((x + 0.5).floor() - x).detach()
+
+
+def byte_product(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    x = (a * b / 256).clamp(max=255)
+    return x + (x.floor() - x).detach()
+
+
 def make_king_bucket_map_ext(num_buckets: int) -> np.ndarray:
     """Mirrored king square (file 4..7, rank 0..7) -> bucket 0..K-1."""
     if num_buckets in (1, 2, 4, 8):
@@ -159,6 +173,8 @@ class FullNNUE(nn.Module):
         scale_cp: float = 400.0,
         mirror_reg_use: bool = True,
         learn_scale: bool = False,
+        single_delta: bool = False,
+        runtime_qat: bool = False,
     ):
         super().__init__()
         self.hidden = hidden
@@ -176,6 +192,11 @@ class FullNNUE(nn.Module):
         self.scale_cp = scale_cp
         self.mirror_reg_use = mirror_reg_use
         self.learn_scale = learn_scale
+        self.single_delta = single_delta
+        self.runtime_qat = runtime_qat
+        if runtime_qat and (not pairwise or single_delta or king_buckets < 2 or
+                            threats != 32 or not l2 or min(ft_qmax, l1_qmax, l2_qmax) <= 0):
+            raise ValueError("Runtime QAT needs a pairwise network with full king deltas, 32 threats and quantized L1/L2")
 
         # Feature transformer base (768, H)
         self.ft_weight = nn.Parameter(torch.empty(768, hidden))
@@ -183,7 +204,11 @@ class FullNNUE(nn.Module):
         self.ft_bias = nn.Parameter(torch.zeros(hidden))
 
         if king_buckets > 1:
-            self.ft_delta = nn.Parameter(torch.zeros(king_buckets, 768, hidden))
+            # With single_delta only bucket 0 (castled corner) receives a
+            # learned delta; all other buckets share the base weights.  The
+            # remaining buckets stay zero in the exported QF01 payload.
+            n_delta = 1 if single_delta else king_buckets
+            self.ft_delta = nn.Parameter(torch.zeros(n_delta, 768, hidden))
         else:
             self.register_parameter("ft_delta", None)
 
@@ -278,29 +303,81 @@ class FullNNUE(nn.Module):
             e_eff = e_q * se[None, :]
         return w_eff, d_eff, e_eff, s
 
-    def quant_l1(self):
-        if self.l1_qmax <= 0 or not self.qat_active.item():
-            return self.l1_weight
+    def _l1_scale(self):
         if self.smooth_locked.item():
             s = self.l1_s_base.clamp(min=1e-4)
         else:
             s = (self.l1_weight.detach().abs().amax() / self.l1_qmax).clamp(min=1e-4)
         if self.learn_scale:
             s = s * self.l1_log_sm.clamp(-1.0, 1.5).exp()
+        return s
+
+    def quant_l1(self):
+        if self.l1_qmax <= 0 or not self.qat_active.item():
+            return self.l1_weight
+        s = self._l1_scale()
         return ste_round_clamp(self.l1_weight / s, self.l1_qmax) * s
 
-    def quant_l2(self):
-        if self.l2_weight is None or self.l2_qmax <= 0 or not self.qat_active.item():
-            return self.l2_weight
+    def _l2_scale(self):
         if self.smooth_locked.item():
             s = self.l2_s_base.clamp(min=1e-4)[:, None, None]
         else:
             s = (self.l2_weight.detach().abs().amax(dim=(1, 2), keepdim=True) / self.l2_qmax).clamp(min=1e-4)
         if self.learn_scale and self.l2_log_sm is not None:
             s = s * self.l2_log_sm.clamp(-1.0, 1.5).exp()[:, None, None]
+        return s
+
+    def quant_l2(self):
+        if self.l2_weight is None or self.l2_qmax <= 0 or not self.qat_active.item():
+            return self.l2_weight
+        s = self._l2_scale()
         return ste_round_clamp(self.l2_weight / s, self.l2_qmax) * s
 
+    def forward_runtime(self, wi, bi, wk, bk, ob, tw, tb):
+        """Train on the QF01 integer activations. Keep the final logit continuous."""
+        unit = QA << S_SHIFT
+        s = ste_round(self._ft_scale().clamp(min=1e-4) * unit).clamp(1, 65535) / unit
+        w = ste_round_clamp(self.ft_weight / s, self.ft_qmax)
+        d = ste_round_clamp(self.ft_delta / s, self.delta_qmax)
+        # Bake king-bucket weights before lookup, as in full_rt.h.
+        table = (w + d).flatten(0, 1)
+        pad = len(table)
+        idx = torch.cat((wi, bi))
+        kb = torch.cat((wk, bk))
+        idx = torch.where(idx < 768, idx + kb[:, None] * 768, pad)
+        if table.is_cuda and self.king_buckets == 2:
+            # At K=2, a batch of 16k positions fits in ~192 MiB. A dense
+            # matrix product beats sorting a million indices in the backward
+            # pass. Each occupied piece-square occurs once per perspective.
+            occupied = table.new_zeros((len(idx), pad + 1))
+            occupied.scatter_(1, idx, 1)
+            acc = occupied[:, :pad] @ table
+        else:
+            acc = F.embedding_bag(idx, F.pad(table, (0, 0, 0, 1)), mode="sum", padding_idx=pad)
+        ext = ste_round_clamp(self.ext_weight / (s / self.ext_div), 7)
+        acc = acc + (torch.cat((tw, tb)) @ ext) / self.ext_div
+        acc = clip_qa(acc * (QA * s) + ste_round(self.ft_bias * QA))
+        left, right = acc.chunk(2, dim=1)
+        feats = torch.cat(byte_product(left, right).chunk(2), dim=1)
+
+        s1 = ste_round(self._l1_scale() * 65536).clamp(1, 65535) / 65536
+        w1 = ste_round_clamp(self.l1_weight / s1, self.l1_qmax)
+        bias1 = ste_round(self.l1_bias * QA / s1)
+        h1 = clip_qa((feats @ w1 + bias1) * s1)
+        h1 = byte_product(h1, h1)
+
+        s2 = ste_round(self._l2_scale().clamp(min=1e-4) * 65536).clamp(1, 65535) / 65536
+        w2 = ste_round_clamp(self.l2_weight / s2, self.l2_qmax)
+        # One matrix product avoids gathering a 32x32 matrix for every position.
+        all_dots = h1 @ w2.transpose(0, 1).flatten(1)
+        dots = all_dots.view(-1, self.out_buckets, self.l2)[torch.arange(len(ob), device=ob.device), ob]
+        bias2 = ste_round(self.l2_bias * QA / s2.squeeze(-1))
+        h2 = clip_qa((dots + bias2[ob]) * s2.squeeze(-1)[ob])
+        return ((h2 / QA).square() * self.out_weight[ob]).sum(1) + self.out_bias[ob]
+
     def forward(self, w_idx, b_idx, w_kb, b_kb, ob, tw, tb):
+        if self.runtime_qat and self.qat_active.item():
+            return self.forward_runtime(w_idx, b_idx, w_kb, b_kb, ob, tw, tb)
         B = w_idx.shape[0]
         H = self.hidden
         w_eff, d_eff, e_eff, _ = self.quant_ft()
@@ -310,12 +387,20 @@ class FullNNUE(nn.Module):
         ab = acc[B:]
 
         if d_eff is not None:
-            K = self.king_buckets
-            d_flat = d_eff.reshape(K * 768, H)
-            d_pad = torch.cat([d_flat, d_flat.new_zeros((1, H))], dim=0)
-            pad_id = K * 768
-            dw_idx = torch.where(w_idx < 768, w_idx + w_kb[:, None] * 768, pad_id)
-            db_idx = torch.where(b_idx < 768, b_idx + b_kb[:, None] * 768, pad_id)
+            if self.single_delta:
+                # Only bucket 0 (the first/rare castled bucket) uses the delta.
+                d_flat = d_eff.reshape(768, H)
+                d_pad = torch.cat([d_flat, d_flat.new_zeros((1, H))], dim=0)
+                pad_id = 768
+                dw_idx = torch.where((w_idx < 768) & (w_kb[:, None] == 0), w_idx, pad_id)
+                db_idx = torch.where((b_idx < 768) & (b_kb[:, None] == 0), b_idx, pad_id)
+            else:
+                K = self.king_buckets
+                d_flat = d_eff.reshape(K * 768, H)
+                d_pad = torch.cat([d_flat, d_flat.new_zeros((1, H))], dim=0)
+                pad_id = K * 768
+                dw_idx = torch.where(w_idx < 768, w_idx + w_kb[:, None] * 768, pad_id)
+                db_idx = torch.where(b_idx < 768, b_idx + b_kb[:, None] * 768, pad_id)
             dacc = F.embedding_bag(torch.cat((dw_idx, db_idx), dim=0), d_pad, mode="sum", padding_idx=pad_id)
             aw = aw + dacc[:B]
             ab = ab + dacc[B:]
@@ -359,7 +444,7 @@ class FullNNUE(nn.Module):
             if delta_l1_reg > 0:
                 loss = loss + delta_l1_reg * self.ft_delta.abs().mean()
             if delta_tv_reg > 0:
-                d = self.ft_delta.view(self.king_buckets, 2, 6, 8, 8, self.hidden)
+                d = self.ft_delta.view(self.ft_delta.shape[0], 2, 6, 8, 8, self.hidden)
                 loss = loss + delta_tv_reg * (
                     (d[:, :, :, 1:, :, :] - d[:, :, :, :-1, :, :]).abs().mean()
                     + (d[:, :, :, :, 1:, :] - d[:, :, :, :, :-1, :]).abs().mean()
@@ -432,6 +517,10 @@ def measure_compressed_size(model: FullNNUE, fast: bool = False) -> dict:
     delta_zero = 0.0
     if K > 1:
         d = sd["ft_delta"][:, :, perm]
+        if d.shape[0] == 1 and K > 1:
+            d_full = np.zeros((K, 768, H), dtype=d.dtype)
+            d_full[0] = d[0]
+            d = d_full
         d_q = np.clip(np.rint(d / s_eff[None, None, :]), -dqmax, dqmax).astype(np.int8)
         delta_zero = float((d_q == 0).mean())
         # Compare 2D-pred vs direct zero-centered packing (flat wins when very sparse)
@@ -556,11 +645,68 @@ def eval_dataset(model: FullNNUE, data, flip_t, kb_t, device, bs=16384):
     return mse / M, mae / max(1.0, cnt), eg_mse / max(1.0, eg_cnt)
 
 
-def collect_shards(mode: str, ltb_mult: int = 1, max_av1: int = 0, max_av2: int = 0, max_hf: int = 0) -> list[Path]:
-    av1 = sorted(AV1_DIR.glob("av_*.part"))
-    av2 = sorted(p for p in AV2_DIR.glob("*.part") if not p.name.startswith("val_"))
-    hf = sorted(AV1_DIR.glob("hf_*.part"))
-    ltbc = sorted(p for p in LTBC_DIR.glob("*.part") if not p.name.startswith("val_"))
+# hf_00053/54 are the sealed final holdout source shards; never train on them.
+SEALED_HOLDOUT_SHARDS = {"hf_00053.part", "hf_00054.part"}
+
+
+def epoch_plan(parts, rng, mix_sources):
+    """Split each shuffled source across the epoch without changing row weights."""
+    sources = {}
+    for i in rng.permutation(len(parts)):
+        path = parts[i]
+        n = path.stat().st_size // 70
+        if not mix_sources:
+            yield [(path, 0, n)]
+        else:
+            sources.setdefault(path.parent, []).append((path, n))
+    if not mix_sources:
+        return
+    plan = [[] for _ in parts]
+    for files in sources.values():
+        total = sum(n for _, n in files)
+        offset = 0
+        for path, n in files:
+            for i in range(len(parts)):
+                start = max(0, total * i // len(parts) - offset)
+                end = min(n, total * (i + 1) // len(parts) - offset)
+                if end > start:
+                    plan[i].append((path, start, end - start))
+            offset += n
+    yield from plan
+
+
+def load_window(window):
+    chunks = [load_part_ext16(path, n, offset) for path, offset, n in window]
+    if len(chunks) == 1:
+        return chunks[0]
+    return tuple(np.concatenate(col) for col in zip(*chunks))
+
+
+def collect_shards(
+    mode: str,
+    ltb_mult: int = 1,
+    max_av1: int = 0,
+    max_av2: int = 0,
+    max_hf: int = 0,
+    av1_dir: Path | None = None,
+    av2_dir: Path | None = None,
+    hf_dir: Path | None = None,
+    ltbc_dir: Path | None = None,
+    extra_av_dirs: tuple[Path, ...] = (),
+) -> list[Path]:
+    av1_dir = av1_dir or AV1_DIR
+    av2_dir = av2_dir or AV2_DIR
+    hf_dir = hf_dir or AV1_DIR
+    ltbc_dir = ltbc_dir or LTBC_DIR
+    av1 = sorted(av1_dir.glob("av_*.part"))
+    av2 = sorted(p for p in av2_dir.glob("*.part") if not p.name.startswith("val_"))
+    for directory in extra_av_dirs:
+        extra = sorted(p for p in directory.glob("*.part") if not p.name.startswith("val_"))
+        if not extra:
+            raise ValueError(f"No AV training shards in {directory}")
+        av2.extend(extra)
+    hf = sorted(p for p in hf_dir.glob("hf_*.part") if p.name not in SEALED_HOLDOUT_SHARDS)
+    ltbc = sorted(p for p in ltbc_dir.glob("*.part") if not p.name.startswith("val_"))
     if max_av1:
         av1 = av1[:max_av1]
     if max_av2:
@@ -574,6 +720,52 @@ def collect_shards(mode: str, ltb_mult: int = 1, max_av1: int = 0, max_av2: int 
     if mode == "all":
         return av1 + av2 + hf + ltbc * ltb_mult
     raise ValueError(f"Unknown data mode: {mode}")
+
+
+@torch.no_grad()
+def warm_start(model: FullNNUE, checkpoint: dict):
+    """Copy a QAT checkpoint, optionally duplicating feature pairs or widening L1/L2 qmax."""
+    cfg, state = checkpoint["config"], checkpoint["state_dict"].copy()
+    for key in ("king_buckets", "threats", "ext_div", "l1", "l2", "ft_qmax", "delta_qmax",
+                "learn_scale", "pairwise", "single_delta"):
+        if cfg.get(key, False) != getattr(model, key):
+            raise ValueError(f"Warm start requires matching {key}")
+    if not state["smooth_locked"].item() or not state["qat_active"].item():
+        raise ValueError("Warm start requires a checkpoint with locked QAT scales")
+    # Allow widening L1/L2 quantization range (e.g. int4 -> 7-bit int8) from the same checkpoint.
+    for qkey, bkey in (("l1_qmax", "l1_s_base"), ("l2_qmax", "l2_s_base")):
+        old_q = int(cfg.get(qkey, 0))
+        new_q = int(getattr(model, qkey))
+        if old_q != new_q:
+            if new_q < old_q or old_q <= 0 or bkey not in state:
+                raise ValueError(f"Warm start requires matching or wider {qkey} ({old_q} -> {new_q})")
+            ratio = min(4.0, float(new_q) / float(old_q))
+            state[bkey] = (state[bkey] / ratio).clamp(min=1e-4)
+    old = cfg["hidden"]
+    if old != model.hidden:
+        if not model.pairwise or not old < model.hidden <= old * 2 or model.hidden % 64:
+            raise ValueError("Widen pairwise networks by up to 2x in multiples of 64")
+        # Each pair feeds one row per perspective. Split those rows in integer
+        # space so the duplicated activations still give the exact same dot.
+        half = old // 2
+        scale = state["l1_s_base"].clamp(min=1e-4)
+        if model.learn_scale:
+            scale = scale * state["l1_log_sm"].clamp(-1, 1.5).exp()
+        scale = (scale * 65536).round().clamp(1, 65535) / 65536
+        q = (state["l1_weight"] / scale).round().clamp(-model.l1_qmax, model.l1_qmax)
+        importance = q.view(2, half, -1).abs().sum((0, 2))
+        selected = importance.argsort(descending=True, stable=True)[:(model.hidden - old) // 2]
+        idx = torch.cat((torch.arange(half), selected))
+        both = torch.cat((idx, idx + half))
+        for name in ("ft_weight", "ft_bias", "ft_delta", "ext_weight", "ft_s_base", "ft_log_sm"):
+            if name in state:
+                state[name] = state[name].index_select(-1, both)
+        duplicate = torch.cat((selected, selected + half))
+        part = (q[duplicate] / 2).trunc()
+        q[duplicate] -= part
+        widened = torch.cat((q.view(2, half, -1), part.view(2, len(selected), -1)), dim=1)
+        state["l1_weight"] = widened.reshape(model.hidden, model.l1) * scale
+    model.load_state_dict(state)
 
 
 def main():
@@ -591,7 +783,19 @@ def main():
     ap.add_argument("--l2-qmax", type=int, default=127)
     ap.add_argument("--pairwise", action="store_true")
     ap.add_argument("--learn-scale", action="store_true")
+    ap.add_argument("--single-delta", action="store_true",
+                    help="Train only the first king-bucket delta; other buckets share the base weights")
     ap.add_argument("--data", choices=("av_ltb", "av_only", "all"), default="av_ltb")
+    ap.add_argument("--clean-root", type=Path, default=None,
+                    help="Optional filtered training root with av/, avf/, hf/, ltbc/ shard directories")
+    ap.add_argument("--extra-av-dir", action="append", default=[],
+                    help="Extra clean AV .part/.ext shards (repeat for additional directories)")
+    ap.add_argument("--init", help="Start from a locked QAT checkpoint at the same or a smaller width")
+    ap.add_argument("--runtime-qat", action="store_true", help="Simulate the packed network's integer activations")
+    ap.add_argument("--freeze-scales", action="store_true", help="Keep the checkpoint's quantization scales fixed")
+    ap.add_argument("--mix-sources", action="store_true",
+                    help="Mix training directories in proportion to their row counts within each shuffled window")
+    ap.add_argument("--max-hf", type=int, default=0, help="Limit HF shards in --data all (0 uses all)")
     ap.add_argument("--ltb-mult", type=int, default=2)
     ap.add_argument("--max-shards", type=int, default=0, help="Cap total shards per epoch (0 = all)")
     ap.add_argument("--epochs", type=int, default=1)
@@ -614,6 +818,10 @@ def main():
     ap.add_argument("--fast-xz", action="store_true")
     ap.add_argument("--out-dir", type=Path, required=True)
     args = ap.parse_args()
+    if args.init and args.qat_warmup_frac:
+        ap.error("--init preserves locked scales and cannot restart FP32 warmup")
+    if args.freeze_scales and not args.init:
+        ap.error("--freeze-scales requires --init")
 
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -623,6 +831,8 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
     cfg = vars(args).copy()
     cfg["out_dir"] = str(args.out_dir)
+    if cfg.get("clean_root") is not None:
+        cfg["clean_root"] = str(cfg["clean_root"])
 
     model = FullNNUE(
         hidden=args.hidden,
@@ -638,7 +848,15 @@ def main():
         ext_div=args.ext_div,
         pairwise=args.pairwise,
         learn_scale=args.learn_scale,
+        single_delta=args.single_delta,
+        runtime_qat=args.runtime_qat,
     ).to(device)
+    if args.init:
+        warm_start(model, torch.load(args.init, map_location="cpu", weights_only=True))
+    if args.freeze_scales:
+        for name, param in model.named_parameters():
+            if name.endswith("_log_sm"):
+                param.requires_grad_(False)
 
     ema_model = copy.deepcopy(model).eval()
     for p in ema_model.parameters():
@@ -652,7 +870,18 @@ def main():
     vfresh = load_part_ext16(VAL_FRESH)
     vltb = load_part_ext16(VAL_LTB)
 
-    all_parts = collect_shards(args.data, ltb_mult=args.ltb_mult)
+    extra_dirs = tuple(map(Path, args.extra_av_dir))
+    if args.clean_root is not None:
+        all_parts = collect_shards(
+            args.data, ltb_mult=args.ltb_mult,
+            av1_dir=args.clean_root / "av", av2_dir=args.clean_root / "avf",
+            hf_dir=args.clean_root / "hf", ltbc_dir=args.clean_root / "ltbc",
+            extra_av_dirs=extra_dirs, max_hf=args.max_hf,
+        )
+    else:
+        all_parts = collect_shards(args.data, ltb_mult=args.ltb_mult, extra_av_dirs=extra_dirs, max_hf=args.max_hf)
+    if not all_parts:
+        ap.error("No training shards found")
     rng = np.random.default_rng(args.seed)
     if args.max_shards and len(all_parts) > args.max_shards:
         # Stratified sample keeping AV and LTB proportional
@@ -670,7 +899,11 @@ def main():
     )
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
-    est_steps = max(1, args.epochs * len(parts) * (1_180_000 // args.batch))
+    # Filtering produces uneven shard sizes. Match the actual last-batch rule.
+    rows = [sum(n for _, _, n in window) for window in epoch_plan(parts, copy.deepcopy(rng), args.mix_sources)]
+    cfg["shards"] = [str(p) for p in parts]
+    est_steps = max(1, args.epochs * sum(n // args.batch + (n % args.batch >= 256) for n in rows))
+    print(f"Training rows per epoch: {sum(rows):,}, total steps: {est_steps:,}", flush=True)
     qat_start_step = int(est_steps * args.qat_warmup_frac)
     if qat_start_step > 0:
         model.qat_active.fill_(0)
@@ -686,9 +919,8 @@ def main():
         return args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * p))
 
     for ep in range(args.epochs):
-        order = rng.permutation(len(parts))
-        for si, pi in enumerate(order, 1):
-            cp, n, sq, f32 = load_part_ext16(parts[pi])
+        for si, window in enumerate(epoch_plan(parts, rng, args.mix_sources), 1):
+            cp, n, sq, f32 = load_window(window)
             M = len(cp)
             seen += M
             perm = rng.permutation(M)
